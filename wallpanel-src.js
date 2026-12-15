@@ -3,7 +3,7 @@
  * Released under the GNU General Public License v3.0
  */
 
-const version = "4.68.0-blazely.10";
+const version = "4.69.1-blazely.1";
 const mediaLoadRetryDelay = 1000;
 const mediaListRetryDelay = 3000;
 const mediaListRateLimitRetryDelay = 60000;
@@ -36,6 +36,7 @@ const defaultConfig = {
 	fade_out_time_browser_mod_popup: 1.0,
 	fade_out_time_interaction: 0.3,
 	crossfade_time: 3.0,
+	release_inactive_media: true,
 	display_time: 15.0,
 	keep_screen_on_time: 0,
 	black_screen_after_time: 0,
@@ -53,6 +54,7 @@ const defaultConfig = {
 	disable_screensaver_when_assist_active: true,
 	show_images: true,
 	image_url: "https://picsum.photos/${width}/${height}?random=${timestamp}",
+	media_type: "auto", // auto / image / video (HTTP URLs only)
 	image_url_entity: "",
 	force_load_media_with_fetch: false,
 	stream_load_media: false,
@@ -68,6 +70,8 @@ const defaultConfig = {
 	immich_persons: [],
 	immich_memories: false,
 	immich_favorites: false,
+	immich_taken_after: "",
+	immich_taken_before: "",
 	immich_resolution: "preview",
 	image_fit_landscape: "cover", // cover / contain
 	image_fit_portrait: "contain", // cover / contain
@@ -119,6 +123,9 @@ const defaultConfig = {
 	badges: [],
 	cards: [],
 	views: [],
+	playlist: [],
+	show_cards: true,
+	hide_cards: false,
 	content_interaction: false,
 	profile: "",
 	profile_entity: "",
@@ -301,6 +308,47 @@ function getRetryAfterDelay(response) {
 		return Math.max(0, retryAt - Date.now());
 	}
 	return null;
+}
+
+// The Unsplash media list is kept in localStorage, so a page reload does not
+// spend another API request before media_list_update_interval has elapsed.
+const unsplashMediaListStorageKey = "wallpanel-unsplash-media-list";
+
+// An entry without a raw URL cannot produce a usable image URL - it would end up
+// as "undefined&w=${width}..." and the list would be applied successfully, so the
+// API fallback would be skipped until the cached list expires.
+function hasUnsplashRawUrl(entry) {
+	return typeof entry?.urls?.raw === "string" && entry.urls.raw.trim() !== "";
+}
+
+function loadUnsplashMediaList(source, maxAge) {
+	try {
+		const stored = JSON.parse(localStorage.getItem(unsplashMediaListStorageKey));
+		const age = Date.now() - stored?.fetchedAt;
+		if (
+			stored?.source === source &&
+			age >= 0 &&
+			age < maxAge &&
+			Array.isArray(stored.entries) &&
+			stored.entries.length
+		) {
+			return stored;
+		}
+	} catch (error) {
+		logger.debug("Failed to load cached Unsplash media list:", error);
+	}
+	return null;
+}
+
+function saveUnsplashMediaList(source, entries) {
+	try {
+		localStorage.setItem(
+			unsplashMediaListStorageKey,
+			JSON.stringify({ source: source, fetchedAt: Date.now(), entries: entries })
+		);
+	} catch (error) {
+		logger.debug("Failed to save Unsplash media list:", error);
+	}
 }
 
 // The message container lives in the document, not in the wallpanel element's
@@ -1037,6 +1085,20 @@ function mergeConfig(target, ...sources) {
 	return mergeConfig(target, ...sources);
 }
 
+function normalizeImageUrl(url) {
+	if (!url || typeof url !== "string") {
+		return url;
+	}
+	url = url.replace(/^media-entity:\/\//, "media-entity-image://");
+	if (url.startsWith("/")) {
+		url = `media-source://media_source${url}`;
+	}
+	if (url.startsWith("media-source://")) {
+		url = url.replace(/\/+$/, "");
+	}
+	return url;
+}
+
 function updateConfig() {
 	const params = new URLSearchParams(window.location.search);
 
@@ -1139,18 +1201,12 @@ function updateConfig() {
 	}
 
 	if (config.image_url) {
-		config.image_url = config.image_url.replace(/^media-entity:\/\//, "media-entity-image://");
-		if (config.image_url.startsWith("/")) {
-			config.image_url = `media-source://media_source${config.image_url}`;
-		}
-		if (mediaSourceType() == "media-source") {
-			config.image_url = config.image_url.replace(/\/+$/, "");
-		}
+		config.image_url = normalizeImageUrl(config.image_url);
 		if (mediaSourceType() == "unsplash-api" && config.media_list_update_interval < 90) {
 			// Unsplash API currently places a limit of 50 requests per hour
 			config.media_list_update_interval = 90;
 		}
-	} else {
+	} else if (!Array.isArray(config.playlist) || config.playlist.length === 0) {
 		config.show_images = false;
 	}
 
@@ -2039,11 +2095,19 @@ function initWallpanel() {
 			this.mediaList = [];
 			this.mediaIndex = -1;
 			this.mediaListDirection = "forwards"; // forwards, backwards
+			this.playlistIndex = 0;
+			this.playlistCycle = 0;
+			this.skipPlaylistItem = false;
+			this.playlistStylePending = false;
+			this.deferredUserSwitchDirection = null;
+			this.baseConfig = null;
+			this.playlistState = [];
 			this.mediaPathLists = [];
 			this.mediaPathQueue = [];
 			this.currentMediaPath = null;
 			this.lastMediaListUpdate;
 			this.updatingMediaList = false;
+			this.updatingMediaListPromise = null;
 			this.mediaListRetryAt = 0;
 			this.mediaListRetryTimer = null;
 			this.updatingMedia = false;
@@ -2055,6 +2119,7 @@ function initWallpanel() {
 			this.lastImageUrlEntityValue = null;
 			this.blockEventsUntil = 0;
 			this.screensaverStartedAt;
+			this.startingScreensaver = false;
 			this.screensaverSessionId = 0;
 			this.screensaverStoppedAt = new Date();
 			this.infoBoxContentCreatedDate;
@@ -2702,8 +2767,58 @@ function initWallpanel() {
 			}, ms);
 		}
 
+		updateInfoContainerVisibility(crossfadeMillis = null) {
+			if (!this.infoContainer) return;
+			const cardsHidden = config.show_cards === false || config.hide_cards === true;
+			const duration =
+				crossfadeMillis !== null && Number.isFinite(crossfadeMillis)
+					? crossfadeMillis
+					: config.crossfade_time > 0
+						? Math.round(config.crossfade_time * 1000)
+						: 800;
+
+			this.infoContainer.style.transition = `opacity ${duration}ms ease-in-out`;
+			if (this.fixedInfoContainer) {
+				this.fixedInfoContainer.style.transition = `opacity ${duration}ms ease-in-out`;
+			}
+
+			if (this._infoHideTimeout) {
+				clearTimeout(this._infoHideTimeout);
+				this._infoHideTimeout = null;
+			}
+
+			if (cardsHidden) {
+				this.infoContainer.style.pointerEvents = "none";
+				this.infoContainer.style.opacity = "0";
+				if (this.fixedInfoContainer) {
+					this.fixedInfoContainer.style.pointerEvents = "none";
+					this.fixedInfoContainer.style.opacity = "0";
+				}
+				this._infoHideTimeout = setTimeout(() => {
+					if (config.show_cards === false || config.hide_cards === true) {
+						this.infoContainer.style.visibility = "hidden";
+						if (this.fixedInfoContainer) {
+							this.fixedInfoContainer.style.visibility = "hidden";
+						}
+					}
+				}, duration);
+			} else {
+				// Inherit the host's visibility so stopped screensavers cannot leave
+				// invisible, clickable cards above the dashboard.
+				this.infoContainer.style.visibility = "inherit";
+				this.infoContainer.style.opacity = "1";
+				this.infoContainer.style.pointerEvents = "none";
+				if (this.fixedInfoContainer) {
+					this.fixedInfoContainer.style.visibility = "inherit";
+					this.fixedInfoContainer.style.opacity = "1";
+					this.fixedInfoContainer.style.pointerEvents = "none";
+				}
+			}
+		}
+
 		createInfoBoxContent() {
 			logger.debug("Creating info box content");
+			this.updateInfoContainerVisibility();
 			const haPanelLovelace = getHaPanelLovelace();
 			if (!haPanelLovelace) {
 				return;
@@ -2888,6 +3003,119 @@ function initWallpanel() {
 
 		getDisplayTime() {
 			return this.displayTime;
+		}
+
+		isPlaylistActive() {
+			return Boolean(config.playlist && Array.isArray(config.playlist) && config.playlist.length > 0);
+		}
+
+		getCurrentPlaylistItem() {
+			if (!this.isPlaylistActive()) {
+				return null;
+			}
+			if (this.playlistIndex >= config.playlist.length || this.playlistIndex < 0) {
+				this.playlistIndex = 0;
+			}
+			const raw = config.playlist[this.playlistIndex];
+			if (typeof raw === "string") {
+				return { image_url: raw, cycles: 1 };
+			}
+			if (isObject(raw)) {
+				return {
+					cycles: 1,
+					...raw
+				};
+			}
+			return null;
+		}
+
+		skipCurrentPlaylistItem() {
+			// Force the next non-entity_update switch to advance past the failing item regardless of direction
+			this.skipPlaylistItem = true;
+		}
+
+		applyPendingPlaylistStyle() {
+			if (this.playlistStylePending) {
+				this.playlistStylePending = false;
+				this.updateStyle();
+			}
+		}
+
+		applyPlaylistItem(index, preserveListState = true) {
+			if (!this.isPlaylistActive()) {
+				return;
+			}
+			if (!this.baseConfig) {
+				this.baseConfig = { ...config };
+			}
+			const nextIndex = (index + config.playlist.length) % config.playlist.length;
+			if (preserveListState && this.playlistState) {
+				this.playlistState[this.playlistIndex] = {
+					mediaList: this.mediaList ? [...this.mediaList] : [],
+					mediaIndex: this.mediaIndex,
+					lastMediaListUpdate: this.lastMediaListUpdate,
+					mediaPathLists: this.mediaPathLists
+						? this.mediaPathLists.map((entry) => ({ ...entry, medias: [...entry.medias] }))
+						: [],
+					mediaPathQueue: this.mediaPathQueue ? [...this.mediaPathQueue] : [],
+					currentMediaPath: this.currentMediaPath || null,
+					mediaListRetryAt: this.mediaListRetryAt || 0
+				};
+			}
+			if (this.mediaListRetryTimer && (nextIndex !== this.playlistIndex || !preserveListState)) {
+				clearTimeout(this.mediaListRetryTimer);
+				this.mediaListRetryTimer = null;
+			}
+			this.playlistIndex = nextIndex;
+			const item = this.getCurrentPlaylistItem();
+			if (!item) {
+				return;
+			}
+
+			// Restore base configuration and overlay current item parameters
+			for (const key in this.baseConfig) {
+				config[key] = this.baseConfig[key];
+			}
+			for (const rawKey in item) {
+				const key = renamedConfigOptions[rawKey] || rawKey;
+				// "playlist" is excluded so an item cannot replace the playlist that is being sequenced
+				if (key !== "cycles" && key !== "playlist") {
+					let val = item[rawKey];
+					if (key === "immich_api_keys" && !Array.isArray(val)) {
+						val = [val];
+					}
+					config[key] = val;
+				}
+			}
+			if (config.image_url) {
+				config.image_url = normalizeImageUrl(config.image_url);
+			}
+			if (mediaSourceType() === "unsplash-api" && config.media_list_update_interval < 90) {
+				config.media_list_update_interval = 90;
+			}
+
+			const savedState = this.playlistState[this.playlistIndex];
+			if (savedState && savedState.mediaList && savedState.mediaList.length > 0) {
+				this.mediaList = savedState.mediaList;
+				this.mediaIndex = savedState.mediaIndex !== undefined ? savedState.mediaIndex : -1;
+				this.lastMediaListUpdate = savedState.lastMediaListUpdate || 0;
+				this.mediaPathLists = savedState.mediaPathLists || [];
+				this.mediaPathQueue = savedState.mediaPathQueue || [];
+				this.currentMediaPath = savedState.currentMediaPath || null;
+				this.mediaListRetryAt = savedState.mediaListRetryAt || 0;
+			} else {
+				this.mediaList = [];
+				this.mediaIndex = -1;
+				this.lastMediaListUpdate = 0;
+				this.resetMediaPathLists();
+				this.mediaListRetryAt = savedState ? savedState.mediaListRetryAt || 0 : 0;
+			}
+			this.setDisplayTime();
+			// crossfade_time and other style-bound keys are only applied to the DOM by updateStyle().
+			// Defer it until the item's media is actually switched in, so the outgoing media is not
+			// restyled while the next item loads (or for the retry delay if it fails to load).
+			this.playlistStylePending = true;
+			logger.debug(`Playlist activated item ${this.playlistIndex}:`, item);
 		}
 
 		restartProgressBarAnimation() {
@@ -3093,6 +3321,7 @@ function initWallpanel() {
 		}
 
 		connectedCallback() {
+			this.setAttribute("inert", "");
 			this.style.zIndex = config.z_index;
 			this.style.visibility = "hidden";
 			this.style.opacity = 0;
@@ -3363,8 +3592,50 @@ function initWallpanel() {
 				wallpanel.moveInfoBox(0, 0);
 			}
 
+			const prevBaseConfig = this.baseConfig;
+			const playlistChanged = JSON.stringify(oldConfig?.playlist) != JSON.stringify(config?.playlist);
+			const baseConfigSourceChange =
+				this.isPlaylistActive() &&
+				prevBaseConfig &&
+				(prevBaseConfig.image_url != config.image_url ||
+					prevBaseConfig.media_type != config.media_type ||
+					prevBaseConfig.media_order != config.media_order ||
+					prevBaseConfig.media_list_max_size != config.media_list_max_size ||
+					JSON.stringify(prevBaseConfig.exclude_filenames) != JSON.stringify(config.exclude_filenames) ||
+					JSON.stringify(prevBaseConfig.exclude_media_types) != JSON.stringify(config.exclude_media_types) ||
+					prevBaseConfig.immich_shared_albums != config.immich_shared_albums ||
+					prevBaseConfig.immich_memories != config.immich_memories ||
+					prevBaseConfig.immich_favorites != config.immich_favorites ||
+					JSON.stringify(prevBaseConfig.immich_album_names) != JSON.stringify(config.immich_album_names) ||
+					JSON.stringify(prevBaseConfig.immich_tag_names) != JSON.stringify(config.immich_tag_names) ||
+					JSON.stringify(prevBaseConfig.immich_persons) != JSON.stringify(config.immich_persons) ||
+					JSON.stringify(prevBaseConfig.immich_exclude_tag_names) != JSON.stringify(config.immich_exclude_tag_names) ||
+					prevBaseConfig.immich_taken_after != config.immich_taken_after ||
+					prevBaseConfig.immich_taken_before != config.immich_taken_before);
+			if (this.isPlaylistActive()) {
+				if (playlistChanged || baseConfigSourceChange) {
+					// Saved per-item state is indexed by position and is invalid once the playlist or inherited source settings change
+					this.playlistState = [];
+				}
+				this.baseConfig = { ...config };
+				this.applyPlaylistItem(
+					this.playlistIndex,
+					!playlistChanged && !baseConfigSourceChange && Boolean(this.mediaList && this.mediaList.length > 0)
+				);
+				// The current item stays on screen during a reconfigure, so apply its styles immediately
+				this.applyPendingPlaylistStyle();
+			} else {
+				this.baseConfig = null;
+				this.playlistState = [];
+				this.playlistIndex = 0;
+				this.playlistCycle = 0;
+				this.skipPlaylistItem = false;
+			}
+
 			const sourceChange =
+				playlistChanged ||
 				oldConfig.image_url != config.image_url ||
+				oldConfig.media_type != config.media_type ||
 				oldConfig.media_order != config.media_order ||
 				oldConfig.media_list_max_size != config.media_list_max_size ||
 				JSON.stringify(oldConfig.exclude_filenames) != JSON.stringify(config.exclude_filenames) ||
@@ -3375,13 +3646,15 @@ function initWallpanel() {
 						config.immich_favorites != oldConfig.immich_favorites ||
 						JSON.stringify(config.immich_album_names) != JSON.stringify(oldConfig.immich_album_names) ||
 						JSON.stringify(config.immich_tag_names) != JSON.stringify(oldConfig.immich_tag_names) ||
-						JSON.stringify(config.immich_persons) != JSON.stringify(oldConfig.immich_persons)));
+						JSON.stringify(config.immich_persons) != JSON.stringify(oldConfig.immich_persons) ||
+						config.immich_taken_after != oldConfig.immich_taken_after ||
+						config.immich_taken_before != oldConfig.immich_taken_before));
 			if (
 				config.show_images &&
 				(!this.mediaList || !this.mediaList.length || !oldConfigAvailable || !oldConfig.show_images || sourceChange)
 			) {
 				const wp = this;
-				const switchMedia = this.screensaverRunning() && oldConfigAvailable;
+				const switchMedia = this.screensaverRunning() && oldConfigAvailable && !this.startingScreensaver;
 
 				if (sourceChange) {
 					this.clearMediaListRetry();
@@ -3416,13 +3689,34 @@ function initWallpanel() {
 		}
 
 		getMoreInfoDialog() {
-			const moreInfoDialog = elHass.shadowRoot.querySelector("ha-more-info-dialog");
-			if (!moreInfoDialog) {
+			const moreInfoDialog = elHass?.shadowRoot?.querySelector("ha-more-info-dialog");
+			if (!moreInfoDialog?.shadowRoot) {
 				return;
 			}
+			// HA 2026.11 uses an adaptive dialog, with a dialog or bottom sheet
+			// inside its own shadow root. The host can remain mounted after closing.
+			const adaptiveDialog = moreInfoDialog.shadowRoot.querySelector("ha-adaptive-dialog");
+			if (adaptiveDialog) {
+				return adaptiveDialog.open ? adaptiveDialog : undefined;
+			}
 			const dialog = moreInfoDialog.shadowRoot.querySelector("ha-dialog");
-			if (dialog) {
+			if (dialog?.open) {
 				return dialog;
+			}
+		}
+
+		closeMoreInfoDialog() {
+			this.moreInfoDialogOpenedAt = 0;
+			const dialog = this.getMoreInfoDialog();
+			if (!dialog) {
+				return;
+			}
+			const moreInfoDialog = elHass.shadowRoot.querySelector("ha-more-info-dialog");
+			if (typeof moreInfoDialog.closeDialog === "function") {
+				moreInfoDialog.closeDialog();
+			} else if (typeof dialog.close === "function") {
+				// Compatibility with older dialog implementations.
+				dialog.close();
 			}
 		}
 
@@ -3431,6 +3725,10 @@ function initWallpanel() {
 			function showDialog(attempt = 1) {
 				const dialog = wp.getMoreInfoDialog();
 				if (dialog) {
+					// Adaptive dialogs already use the browser's top layer.
+					if (dialog.localName === "ha-adaptive-dialog") {
+						return;
+					}
 					dialog.style.position = "absolute";
 					dialog.style.zIndex = wp.style.zIndex + 1;
 					return;
@@ -3440,6 +3738,68 @@ function initWallpanel() {
 				}
 			}
 			showDialog();
+		}
+
+		fetchAddressData(infoCacheUrl, mediaElement = null) {
+			if (!config.fetch_address_data || !infoCacheUrl) {
+				return;
+			}
+			const mediaInfo = mediaInfoCache.get(infoCacheUrl);
+			if (!mediaInfo || mediaInfo.address) {
+				return;
+			}
+			const exifLat = mediaInfo.GPSLatitude;
+			const exifLong = mediaInfo.GPSLongitude;
+			let latitude = null;
+			let longitude = null;
+			if (exifLat && !isNaN(exifLat[0])) {
+				const m = mediaInfo.GPSLatitudeRef == "S" ? -1 : 1;
+				latitude =
+					exifLat.length >= 3 ? exifLat[0] * m + (exifLat[1] * m * 60 + exifLat[2] * m) / 3600 : exifLat[0] * m;
+			}
+			if (exifLong && !isNaN(exifLong[0])) {
+				const m = mediaInfo.GPSLongitudeRef == "W" ? -1 : 1;
+				longitude =
+					exifLong.length >= 3 ? exifLong[0] * m + (exifLong[1] * m * 60 + exifLong[2] * m) / 3600 : exifLong[0] * m;
+			}
+			if (latitude === null || longitude === null) {
+				return;
+			}
+
+			const wp = this;
+			mediaInfo.address = {};
+			logger.debug(`Fetching nominatim data for lat=${latitude} lon=${longitude}`);
+
+			const xhr = new XMLHttpRequest();
+			xhr.onload = function () {
+				if (this.status == 200 || this.status === 0) {
+					const info = JSON.parse(xhr.responseText);
+					logger.debug("nominatim data:", info);
+					if (info && info.address) {
+						const cachedInfo = mediaInfoCache.get(infoCacheUrl);
+						if (cachedInfo) {
+							cachedInfo.address = info.address;
+							wp.setMediaDataInfo(mediaElement);
+						} else {
+							logger.warn("URL not in cache:", infoCacheUrl);
+						}
+					}
+				} else {
+					delete mediaInfo.address;
+					logger.error("nominatim error:", this.status, xhr.status, xhr.responseText);
+				}
+			};
+			xhr.onerror = function (event) {
+				delete mediaInfo.address;
+				logger.error("nominatim error:", event);
+			};
+			xhr.ontimeout = function (event) {
+				delete mediaInfo.address;
+				logger.error("nominatim timeout:", event);
+			};
+			xhr.open("GET", `https://nominatim.openstreetmap.org/reverse?lat=${latitude}&lon=${longitude}&format=json`);
+			xhr.timeout = 15000;
+			xhr.send();
 		}
 
 		fetchEXIFInfo(img) {
@@ -3456,44 +3816,6 @@ function initWallpanel() {
 				logger.debug("EXIF data:", tmpImg.exifdata);
 				addToMediaInfoCache(tmpImg.infoCacheUrl, tmpImg.exifdata);
 				wp.setMediaDataInfo(tmpImg);
-
-				const exifLong = tmpImg.exifdata["GPSLongitude"];
-				const exifLat = tmpImg.exifdata["GPSLatitude"];
-				if (config.fetch_address_data && exifLong && !isNaN(exifLong[0]) && exifLat && !isNaN(exifLat[0])) {
-					let m = tmpImg.exifdata["GPSLatitudeRef"] == "S" ? -1 : 1;
-					const latitude = exifLat[0] * m + (exifLat[1] * m * 60 + exifLat[2] * m) / 3600;
-					m = tmpImg.exifdata["GPSLongitudeRef"] == "W" ? -1 : 1;
-					const longitude = exifLong[0] * m + (exifLong[1] * m * 60 + exifLong[2] * m) / 3600;
-					logger.debug(`Fetching nominatim data for lat=${latitude} lon=${longitude}`);
-
-					const xhr = new XMLHttpRequest();
-					xhr.onload = function () {
-						if (this.status == 200 || this.status === 0) {
-							const info = JSON.parse(xhr.responseText);
-							logger.debug("nominatim data:", info);
-							if (info && info.address) {
-								const mediaInfo = mediaInfoCache.get(tmpImg.infoCacheUrl);
-								if (mediaInfo) {
-									mediaInfo.address = info.address;
-									wp.setMediaDataInfo(tmpImg);
-								} else {
-									logger.warn("URL not in cache:", tmpImg.infoCacheUrl);
-								}
-							}
-						} else {
-							logger.error("nominatim error:", this.status, xhr.status, xhr.responseText);
-						}
-					};
-					xhr.onerror = function (event) {
-						logger.error("nominatim error:", event);
-					};
-					xhr.ontimeout = function (event) {
-						logger.error("nominatim timeout:", event);
-					};
-					xhr.open("GET", `https://nominatim.openstreetmap.org/reverse?lat=${latitude}&lon=${longitude}&format=json`);
-					xhr.timeout = 15000;
-					xhr.send();
-				}
 			});
 		}
 
@@ -3574,6 +3896,8 @@ function initWallpanel() {
 			mediaInfo.mediaCount = this.mediaList.length;
 
 			logger.debug("Media info:", mediaInfo);
+
+			this.fetchAddressData(infoCacheUrl, mediaElement);
 
 			let html = config.image_info_template || "";
 			if (html == "analyze") {
@@ -3681,15 +4005,30 @@ function initWallpanel() {
 			this.mediaListRetryAt = 0;
 		}
 
+		isMediaListUpdateDue(now = Date.now()) {
+			if (!this.lastMediaListUpdate || now - this.lastMediaListUpdate >= config.media_list_update_interval * 1000) {
+				return true;
+			}
+			// Memories follow the browser's calendar day, including when restoring a cached playlist item.
+			return (
+				mediaSourceType() === "immich-api" &&
+				config.immich_memories &&
+				!config.immich_persons?.length &&
+				new Date(now).toDateString() !== new Date(this.lastMediaListUpdate).toDateString()
+			);
+		}
+
 		async updateMediaList(callback = null, force = false, retryCount = 0) {
 			if (!config.image_url) return;
-			if (this.updatingMediaList) return;
-			if (this.mediaListRetryAt > Date.now()) return;
-			if (!force) {
-				if (new Date().getTime() - this.lastMediaListUpdate < config.media_list_update_interval * 1000) {
-					return;
+			if (this.updatingMediaListPromise) {
+				await this.updatingMediaListPromise;
+				if (callback && this.mediaList && this.mediaList.length > 0) {
+					callback();
 				}
+				return;
 			}
+			if (this.mediaListRetryAt > Date.now()) return;
+			if (!force && !this.isMediaListUpdateDue()) return;
 			this.clearMediaListRetry();
 
 			const wp = this;
@@ -3718,40 +4057,65 @@ function initWallpanel() {
 
 			this.updatingMediaList = true;
 			this.lastMediaListUpdate = Date.now();
-			try {
-				await updateFunction.bind(wp)();
-				this.clearMediaListRetry();
-				logger.debug(`Media list from ${sourceType} is now:`, wp.mediaList);
-				if (callback) {
+			this.updatingMediaListPromise = (async () => {
+				let succeeded = false;
+				try {
+					await updateFunction.bind(wp)();
+					this.clearMediaListRetry();
+					logger.debug(`Media list from ${sourceType} is now:`, wp.mediaList);
+					succeeded = true;
+				} catch (error) {
+					const maxRetries = 3;
+					let retryDelay = mediaListRetryDelay;
+					if (error.httpStatus === 429) {
+						if (Number.isFinite(error.retryAfterDelay)) {
+							retryDelay = Math.max(error.retryAfterDelay, mediaListRetryDelay);
+						} else {
+							retryDelay = Math.min(mediaListRateLimitRetryDelay * 2 ** retryCount, maxMediaListRateLimitRetryDelay);
+						}
+					}
+					if (error.noRetry) {
+						logger.error(`Failed to update media list from ${config.image_url}: ${error.message || stringify(error)}`);
+					} else {
+						logger.warn(`Failed to update media list from ${sourceType}:`, error);
+						if (retryCount < maxRetries) {
+							logger.warn(
+								`Retrying media list update in ${retryDelay / 1000} seconds (attempt ${retryCount + 1}/${maxRetries})...`
+							);
+							this.mediaListRetryAt = Date.now() + retryDelay;
+							this.mediaListRetryTimer = setTimeout(() => {
+								wp.mediaListRetryTimer = null;
+								wp.mediaListRetryAt = 0;
+								wp.updateMediaList(callback, true, retryCount + 1);
+							}, retryDelay);
+						} else {
+							const errorMsg = `Failed to update media list from ${config.image_url} after ${maxRetries} retries: ${error.message || stringify(error)}`;
+							logger.error(errorMsg);
+						}
+					}
+				} finally {
+					this.updatingMediaList = false;
+					this.updatingMediaListPromise = null;
+				}
+				// Run the callback only after the refresh state is cleared, so a switch requested
+				// by the callback is not deferred as if a refresh were still in flight
+				if (succeeded && callback) {
 					callback();
 				}
-			} catch (error) {
-				const maxRetries = 3;
-				let retryDelay = mediaListRetryDelay;
-				if (error.httpStatus === 429) {
-					if (Number.isFinite(error.retryAfterDelay)) {
-						retryDelay = Math.max(error.retryAfterDelay, mediaListRetryDelay);
-					} else {
-						retryDelay = Math.min(mediaListRateLimitRetryDelay * 2 ** retryCount, maxMediaListRateLimitRetryDelay);
+				// Replay a manual next/previous that arrived while the refresh was in flight
+				if (this.deferredUserSwitchDirection) {
+					const direction = this.deferredUserSwitchDirection;
+					this.deferredUserSwitchDirection = null;
+					if (this.screensaverRunning() && !this.updatingMedia) {
+						const prevDirection = this.mediaListDirection;
+						this.mediaListDirection = direction;
+						this.switchActiveMedia("user_action").finally(() => {
+							this.mediaListDirection = prevDirection;
+						});
 					}
 				}
-				logger.warn(`Failed to update media list from ${sourceType}:`, error);
-				if (retryCount < maxRetries) {
-					logger.warn(
-						`Retrying media list update in ${retryDelay / 1000} seconds (attempt ${retryCount + 1}/${maxRetries})...`
-					);
-					this.mediaListRetryAt = Date.now() + retryDelay;
-					this.mediaListRetryTimer = setTimeout(() => {
-						wp.mediaListRetryTimer = null;
-						wp.mediaListRetryAt = 0;
-						wp.updateMediaList(callback, true, retryCount + 1);
-					}, retryDelay);
-				} else {
-					const errorMsg = `Failed to update media list from ${config.image_url} after ${maxRetries} retries: ${error.message || stringify(error)}`;
-					logger.error(errorMsg);
-				}
-			}
-			this.updatingMediaList = false;
+			})();
+			await this.updatingMediaListPromise;
 		}
 
 		resetMediaPathLists() {
@@ -3912,8 +4276,38 @@ function initWallpanel() {
 		}
 
 		async updateMediaListFromUnsplashAPI() {
-			const urls = [];
-			const requestUrl = `${config.image_url}&count=30`;
+			// The configuration can change while the request is in flight, so the
+			// source is captured once and used for the request, for the cache key and
+			// for checking whether the response is still wanted when it arrives.
+			const source = config.image_url;
+
+			const setMediaList = (entries) => {
+				if (!Array.isArray(entries) || !entries.every(hasUnsplashRawUrl)) {
+					throw new Error("Unsplash media list contains an entry without a raw URL");
+				}
+				const urls = [];
+				entries.forEach((entry) => {
+					logger.debug(entry);
+					const url = `${entry.urls.raw}&w=\${width}&h=\${height}&auto=format`;
+					urls.push(url);
+					addToMediaInfoCache(url, entry);
+				});
+				this.mediaList = urls;
+			};
+
+			const cached = loadUnsplashMediaList(source, config.media_list_update_interval * 1000);
+			if (cached) {
+				try {
+					setMediaList(cached.entries);
+					logger.debug("Using cached Unsplash media list");
+					this.lastMediaListUpdate = cached.fetchedAt;
+					return;
+				} catch (error) {
+					logger.debug("Ignoring invalid cached Unsplash media list:", error);
+				}
+			}
+
+			const requestUrl = `${source}&count=30`;
 
 			logger.debug(`Unsplash API request: ${requestUrl}`);
 			try {
@@ -3943,13 +4337,23 @@ function initWallpanel() {
 				const json = await response.json();
 				logger.debug("Got Unsplash API response");
 
-				json.forEach((entry) => {
-					logger.debug(entry);
-					const url = `${entry.urls.raw}&w=\${width}&h=\${height}&auto=format`;
-					urls.push(url);
-					addToMediaInfoCache(url, entry);
-				});
-				this.mediaList = urls;
+				if (config.image_url !== source) {
+					// The source changed while the request was pending: this response
+					// belongs to a query that is no longer configured, so it must not be
+					// applied or cached under the current one. Ask for the new source as
+					// soon as this update has finished, because the running update blocks
+					// further updateMediaList() calls.
+					logger.debug(`Discarding Unsplash API response: image_url changed from ${source} to ${config.image_url}`);
+					setTimeout(() => {
+						if (typeof this.updateMediaList === "function") {
+							this.updateMediaList(null, true);
+						}
+					}, 0);
+					return;
+				}
+
+				setMediaList(json);
+				saveUnsplashMediaList(source, json);
 			} catch (error) {
 				if (error.name === "AbortError") {
 					throw new Error(`Unsplash API request timed out: ${requestUrl}`);
@@ -4018,6 +4422,64 @@ function initWallpanel() {
 				}
 			}
 
+			function parseImmichDateBound(value, optionName) {
+				if (value === undefined || value === null || value === "") {
+					return null;
+				}
+				const ms = value instanceof Date ? value.getTime() : Date.parse(value);
+				if (Number.isNaN(ms)) {
+					const error = new Error(`Invalid ${optionName} date: "${value}"`);
+					error.noRetry = true;
+					throw error;
+				}
+				return ms;
+			}
+
+			const takenAfterMs = parseImmichDateBound(config.immich_taken_after, "immich_taken_after");
+			const takenBeforeMs = parseImmichDateBound(config.immich_taken_before, "immich_taken_before");
+
+			function getAssetCaptureDate(asset) {
+				return asset.fileCreatedAt || asset.exifInfo?.dateTimeOriginal || asset.localDateTime || null;
+			}
+
+			function isAssetWithinDateBounds(asset) {
+				if (takenAfterMs === null && takenBeforeMs === null) {
+					return true;
+				}
+				const rawDate = getAssetCaptureDate(asset);
+				if (!rawDate) {
+					return false;
+				}
+				const assetMs = rawDate instanceof Date ? rawDate.getTime() : Date.parse(rawDate);
+				if (Number.isNaN(assetMs)) {
+					return false;
+				}
+				if (takenAfterMs !== null && assetMs < takenAfterMs) {
+					return false;
+				}
+				if (takenBeforeMs !== null && assetMs > takenBeforeMs) {
+					return false;
+				}
+				return true;
+			}
+
+			function isMemoryWithinDateBounds(memory) {
+				const year = memory?.data?.year;
+				if (!Number.isInteger(year)) {
+					return true;
+				}
+				// Allow full UTC timezone range (-12h to +14h) so boundary years are checked per asset.
+				const yearStartMs = Date.UTC(year, 0, 1) - 14 * 3600 * 1000;
+				const yearEndMs = Date.UTC(year + 1, 0, 1) + 12 * 3600 * 1000;
+				if (takenAfterMs !== null && yearEndMs < takenAfterMs) {
+					return false;
+				}
+				if (takenBeforeMs !== null && yearStartMs > takenBeforeMs) {
+					return false;
+				}
+				return true;
+			}
+
 			function getImmichExifDimensions(exif) {
 				if (!exif?.exifImageWidth || !exif?.exifImageHeight) {
 					return null;
@@ -4046,6 +4508,43 @@ function initWallpanel() {
 					return null;
 				}
 				return dimensions.width >= dimensions.height ? "landscape" : "portrait";
+			}
+
+			function mapImmichExifToWallpanel(exifInfo) {
+				if (!exifInfo) return {};
+				const mapped = { ...exifInfo };
+				if (exifInfo.dateTimeOriginal) mapped.DateTimeOriginal = exifInfo.dateTimeOriginal;
+				if (exifInfo.make) mapped.Make = exifInfo.make;
+				if (exifInfo.model) mapped.Model = exifInfo.model;
+				if (exifInfo.fNumber) mapped.FNumber = exifInfo.fNumber;
+				if (exifInfo.exposureTime) mapped.ExposureTime = exifInfo.exposureTime;
+				if (exifInfo.focalLength) mapped.FocalLength = exifInfo.focalLength;
+				if (exifInfo.iso) mapped.ISOSpeedRatings = exifInfo.iso;
+				if (exifInfo.exifImageWidth) {
+					mapped.ImageWidth = exifInfo.exifImageWidth;
+					mapped.PixelXDimension = exifInfo.exifImageWidth;
+				}
+				if (exifInfo.exifImageHeight) {
+					mapped.ImageHeight = exifInfo.exifImageHeight;
+					mapped.PixelYDimension = exifInfo.exifImageHeight;
+				}
+				if (exifInfo.orientation) mapped.Orientation = exifInfo.orientation;
+				if (exifInfo.lensModel) mapped.LensModel = exifInfo.lensModel;
+				if (exifInfo.projectionType) mapped.ProjectionType = exifInfo.projectionType;
+				if (exifInfo.city) mapped.City = exifInfo.city;
+				if (exifInfo.state) mapped.State = exifInfo.state;
+				if (exifInfo.country) mapped.Country = exifInfo.country;
+				if (exifInfo.description) mapped.ImageDescription = exifInfo.description;
+				if (exifInfo.latitude !== undefined && exifInfo.latitude !== null && !isNaN(exifInfo.latitude)) {
+					mapped.GPSLatitude = [Math.abs(exifInfo.latitude)];
+					mapped.GPSLatitudeRef = exifInfo.latitude < 0 ? "S" : "N";
+				}
+				if (exifInfo.longitude !== undefined && exifInfo.longitude !== null && !isNaN(exifInfo.longitude)) {
+					mapped.GPSLongitude = [Math.abs(exifInfo.longitude)];
+					mapped.GPSLongitudeRef = exifInfo.longitude < 0 ? "W" : "E";
+				}
+				logger.debug("Mapped immich EXIF to wallpanel format:", mapped);
+				return mapped;
 			}
 
 			async function fetchExcludedAssetIds(apiKey) {
@@ -4121,18 +4620,31 @@ function initWallpanel() {
 								asset.width = assetInfo.width;
 								asset.height = assetInfo.height;
 								asset.isEdited = assetInfo.isEdited;
+								if (assetInfo.fileCreatedAt) {
+									asset.fileCreatedAt = assetInfo.fileCreatedAt;
+								}
+								if (assetInfo.localDateTime) {
+									asset.localDateTime = assetInfo.localDateTime;
+								}
 							}
 						})
 					);
 				}
 			}
 
-			async function processAssets(assets, apiKey, folderName = null) {
+			async function processAssets(assets, apiKey, folderName = null, applyDateBounds = false) {
 				assets = assets.filter((asset) => !excludedAssetIds.has(asset.id));
+				if (applyDateBounds && (takenAfterMs !== null || takenBeforeMs !== null)) {
+					assets = assets.filter((asset) => !getAssetCaptureDate(asset) || isAssetWithinDateBounds(asset));
+				}
 				await fetchAssetInfo(assets, apiKey);
 
 				for (const asset of assets) {
 					logger.debug("Processing immich asset", asset);
+					if (applyDateBounds && !isAssetWithinDateBounds(asset)) {
+						logger.debug("Media item excluded due to capture date bounds");
+						continue;
+					}
 					if (
 						excludedTagNames.size > 0 &&
 						(asset.tags || []).some((tag) =>
@@ -4191,7 +4703,7 @@ function initWallpanel() {
 					}
 					urls.push(url);
 
-					const info = asset.exifInfo || {};
+					const info = mapImmichExifToWallpanel(asset.exifInfo);
 					info["immichApiKey"] = apiKey;
 					info["mediaType"] = assetType;
 					info["image"] = {
@@ -4227,6 +4739,17 @@ function initWallpanel() {
 			}
 
 			try {
+				function getImmichSearchParams(baseParams = {}) {
+					const params = { ...baseParams, withExif: true };
+					if (config.immich_taken_after) {
+						params.takenAfter = config.immich_taken_after;
+					}
+					if (config.immich_taken_before) {
+						params.takenBefore = config.immich_taken_before;
+					}
+					return params;
+				}
+
 				for (const apiKey of config.immich_api_keys) {
 					logger.debug(`Using immich API key ${apiKey}`);
 					await fetchExcludedAssetIds(apiKey);
@@ -4272,7 +4795,7 @@ function initWallpanel() {
 									logger.debug(`Fetching asset metadata page ${page}`);
 									const searchResults = await wp._immichFetch(`${apiUrl}/search/metadata`, apiKey, {
 										method: "POST",
-										body: JSON.stringify({ personIds: personIds, withExif: true, page: page, size: 1000 })
+										body: JSON.stringify(getImmichSearchParams({ personIds: personIds, page: page, size: 1000 }))
 									});
 									logger.debug(`Got immich API response`, searchResults);
 									if (!searchResults.assets.count) {
@@ -4295,17 +4818,19 @@ function initWallpanel() {
 						const allMemories = await wp._immichFetch(`${apiUrl}/memories?type=on_this_day`, apiKey);
 						logger.debug(`Got immich API response`, allMemories);
 						const now = new Date();
+						// Immich encodes calendar dates as UTC day boundaries. Compare them with the local day.
+						const today = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
 						const visibleMemories = allMemories.filter((memory) => {
-							const showAt = new Date(memory.showAt);
-							const hideAt = new Date(memory.hideAt);
-							return now >= showAt && now <= hideAt;
+							const showDate = new Date(memory.showAt).setUTCHours(0, 0, 0, 0);
+							const hideDate = new Date(memory.hideAt).setUTCHours(0, 0, 0, 0);
+							return today >= showDate && today <= hideDate && isMemoryWithinDateBounds(memory);
 						});
 						logger.debug(`Found ${visibleMemories.length} visible memories`);
 
 						await Promise.all(
 							visibleMemories.map(async (memory) => {
 								logger.debug("Processing memory:", memory);
-								await processAssets(memory.assets, apiKey);
+								await processAssets(memory.assets, apiKey, null, true);
 							})
 						);
 					} else if (config.immich_favorites) {
@@ -4315,7 +4840,7 @@ function initWallpanel() {
 							logger.debug(`Fetching asset metadata page ${page}`);
 							const searchResults = await wp._immichFetch(`${apiUrl}/search/metadata`, apiKey, {
 								method: "POST",
-								body: JSON.stringify({ isFavorite: true, withExif: true, page: page, size: 1000 })
+								body: JSON.stringify(getImmichSearchParams({ isFavorite: true, page: page, size: 1000 }))
 							});
 							logger.debug("Got immich API response", searchResults);
 							if (!searchResults.assets.count) {
@@ -4352,7 +4877,7 @@ function initWallpanel() {
 								logger.debug(`Fetching asset metadata page ${page}`);
 								const searchResults = await wp._immichFetch(`${apiUrl}/search/metadata`, apiKey, {
 									method: "POST",
-									body: JSON.stringify({ tagIds: tagIds, withExif: true, page: page, size: 1000 })
+									body: JSON.stringify(getImmichSearchParams({ tagIds: tagIds, page: page, size: 1000 }))
 								});
 								logger.debug("Got immich API response", searchResults);
 								if (!searchResults.assets.count) {
@@ -4399,7 +4924,7 @@ function initWallpanel() {
 								while (true) {
 									const searchResults = await wp._immichFetch(`${apiUrl}/search/metadata`, apiKey, {
 										method: "POST",
-										body: JSON.stringify({ albumIds: [album.id], withExif: true, page })
+										body: JSON.stringify(getImmichSearchParams({ albumIds: [album.id], page }))
 									});
 									logger.debug(`Got immich album assets (page ${page})`, searchResults);
 									await processAssets(searchResults.assets.items, apiKey, album.albumName);
@@ -4435,6 +4960,14 @@ function initWallpanel() {
 		}
 
 		async updateMediaFromUrl(element, url, mediaType = null, headers = null, useFetch = false) {
+			if (mediaType && element.tagName.toLowerCase() !== mediaType) {
+				element = this.replaceMediaElement(element, mediaType);
+			} else if (
+				!mediaType &&
+				(element.tagName.toLowerCase() === "iframe" || element.tagName.toLowerCase() === "embed")
+			) {
+				element = this.replaceMediaElement(element, "img");
+			}
 			if (config.force_load_media_with_fetch) {
 				useFetch = true;
 			}
@@ -4573,7 +5106,15 @@ function initWallpanel() {
 					await loadMediaWithElement(fallbackElem);
 					return fallbackElem;
 				} catch (e) {
-					throw originalError || e;
+					if (!originalError) {
+						throw e;
+					}
+					// Use a plain Error for older browsers without AggregateError support.
+					const error = new Error(
+						`Failed to load media "${url}" as both ${currentElem.tagName} and ${fallbackElem.tagName}`
+					);
+					error.errors = [originalError, e];
+					throw error;
 				}
 			};
 
@@ -4616,7 +5157,7 @@ function initWallpanel() {
 					mediaIndex--;
 				}
 				if (mediaIndex >= this.mediaList.length) {
-					if (config.media_order == "random_path" && updateIndex) {
+					if (config.media_order == "random_path" && mediaSourceType() == "media-source" && updateIndex) {
 						this.selectNextMediaPath();
 					}
 					mediaIndex = 0;
@@ -4762,9 +5303,13 @@ function initWallpanel() {
 		}
 
 		async updateMediaFromOtherSrc(element) {
+			if (!["auto", "image", "video"].includes(config.media_type)) {
+				throw new Error(`Invalid media_type "${config.media_type}": expected auto, image or video`);
+			}
+			const mediaType = { image: "img", video: "video" }[config.media_type] || null;
 			element.mediaUrl = this.fillPlaceholders(element.mediaUrl);
 			element.infoCacheUrl = element.mediaUrl;
-			return await this.updateMediaFromUrl(element, element.mediaUrl);
+			return await this.updateMediaFromUrl(element, element.mediaUrl, mediaType);
 		}
 
 		async updateMedia(element) {
@@ -5024,88 +5569,183 @@ function initWallpanel() {
 				logger.debug("Already switching media");
 				return;
 			}
-			if (this.afterFadeoutTimer) {
-				clearTimeout(this.afterFadeoutTimer);
-				this.afterFadeoutTimer = null;
-			}
+			// Hold the lock across the entire switch (including any awaited list refresh) so
+			// concurrent callers (e.g. a reconfigure callback) cannot race on the same media buffer.
+			this.updatingMedia = true;
+			try {
+				if (this.afterFadeoutTimer) {
+					clearTimeout(this.afterFadeoutTimer);
+					this.afterFadeoutTimer = null;
+				}
 
-			const sourceType = mediaSourceType();
-			if (sourceType.startsWith("media-entity")) {
-				const mediaEntity = config.image_url.replace(/^media-entity-(image|video):\/\//, "");
-				const entity = this.hass.states[mediaEntity];
-				if (!entity) {
-					logger.error(`Media entity "${mediaEntity}" not available`);
+				if (this.isPlaylistActive() && this.updatingMediaList && eventType !== "start") {
+					// A list refresh for the current item is in flight; advancing now would let its
+					// result overwrite the next item's media list. Timed switches retry on the next tick;
+					// a manual next/previous is queued and replayed once the refresh completes.
+					if (eventType === "user_action") {
+						this.deferredUserSwitchDirection = this.mediaListDirection;
+						logger.debug("Media list update in progress, queueing manual playlist switch");
+					} else {
+						logger.debug("Media list update in progress, deferring playlist advance");
+					}
 					return;
 				}
 
-				if (mediaEntityState != entity.state) {
-					logger.debug(`Media entity ${mediaEntity} state has changed`);
-				} else if (eventType == "entity_update") {
+				const playlistIndexBefore = this.playlistIndex;
+				if (this.isPlaylistActive()) {
+					if (eventType === "start") {
+						this.skipPlaylistItem = false;
+						this.applyPlaylistItem(this.playlistIndex, Boolean(this.mediaList && this.mediaList.length > 0));
+						this.playlistCycle = 1;
+					} else if (eventType === "entity_update" || eventType === "reconfigure") {
+						// An entity state change or a configuration reload refreshes the current item
+						// and must not consume a playlist cycle
+					} else {
+						const currentItem = this.getCurrentPlaylistItem();
+						const targetCycles = Math.max(1, parseInt(currentItem?.cycles, 10) || 1);
+						const forceAdvance = this.skipPlaylistItem;
+						this.skipPlaylistItem = false;
+
+						if (this.mediaListDirection === "backwards") {
+							if (!forceAdvance && this.playlistCycle > 1) {
+								this.playlistCycle--;
+							} else {
+								const prevIndex = (this.playlistIndex - 1 + config.playlist.length) % config.playlist.length;
+								this.applyPlaylistItem(prevIndex, true);
+								const newItem = this.getCurrentPlaylistItem();
+								this.playlistCycle = Math.max(1, parseInt(newItem?.cycles, 10) || 1);
+							}
+						} else {
+							if (!forceAdvance && this.playlistCycle < targetCycles) {
+								this.playlistCycle++;
+							} else {
+								const nextIndex = (this.playlistIndex + 1) % config.playlist.length;
+								this.applyPlaylistItem(nextIndex, true);
+								this.playlistCycle = 1;
+							}
+						}
+					}
+
+					if (!config.show_images) {
+						return;
+					}
+
+					if (!this.mediaList || !this.mediaList.length) {
+						await this.updateMediaList(null, true);
+					}
+				} else if (!config.show_images) {
 					return;
-				} else if (eventType == "start" || eventType == "user_action") {
-					logger.debug(`Media entity ${mediaEntity} state unchanged, but eventType = ${eventType}`);
-				} else if (config.media_entity_load_unchanged) {
-					logger.debug(`Media entity ${mediaEntity} state unchanged, but media_entity_load_unchanged = true`);
-				} else {
+				}
+
+				// True when this call moved the playlist to a different item; the new item must be shown
+				// even if the shared "unchanged" shortcuts below would otherwise skip loading.
+				const playlistItemChanged = this.isPlaylistActive() && this.playlistIndex !== playlistIndexBefore;
+				const sourceType = mediaSourceType();
+				if (sourceType.startsWith("media-entity")) {
+					const mediaEntity = config.image_url.replace(/^media-entity-(image|video):\/\//, "");
+					const entity = this.hass.states[mediaEntity];
+					if (!entity) {
+						logger.error(`Media entity "${mediaEntity}" not available`);
+						this.mediaLoadRetryAt = Date.now() + mediaLoadRetryDelay;
+						if (this.isPlaylistActive() && eventType !== "entity_update") {
+							this.skipCurrentPlaylistItem();
+						}
+						return;
+					}
+
+					if (mediaEntityState != entity.state) {
+						logger.debug(`Media entity ${mediaEntity} state has changed`);
+					} else if (eventType == "entity_update") {
+						return;
+					} else if (eventType == "start" || eventType == "user_action" || playlistItemChanged) {
+						logger.debug(`Media entity ${mediaEntity} state unchanged, but eventType = ${eventType}`);
+					} else if (config.media_entity_load_unchanged) {
+						logger.debug(`Media entity ${mediaEntity} state unchanged, but media_entity_load_unchanged = true`);
+					} else {
+						this.mediaLoadRetryAt = 0;
+						this.lastMediaUpdate = Date.now();
+						if (this.isPaused) {
+							this.mediaTimeElapsedBeforePause = 0;
+						}
+						this.restartProgressBarAnimation();
+						return;
+					}
+					mediaEntityState = entity.state;
+				}
+
+				// In a playlist, entity state changes refresh the image without restarting the display
+				// timer; otherwise a frequently updating entity would hold the playlist on its item.
+				const keepDisplayTimer = this.isPlaylistActive() && eventType === "entity_update";
+				if (!keepDisplayTimer) {
 					this.lastMediaUpdate = Date.now();
 					if (this.isPaused) {
 						this.mediaTimeElapsedBeforePause = 0;
 					}
+				}
+				let crossfadeMillis = 0;
+				if (eventType != "start") {
+					if (config.crossfade_time > 0) {
+						crossfadeMillis = Math.round(config.crossfade_time * 1000);
+					}
+					if (eventType == "user_action" && crossfadeMillis > 250) {
+						crossfadeMillis = 250;
+					}
+				}
+
+				const activeElement = this.getActiveMediaElement();
+				if (
+					(sourceType === "iframe" || sourceType === "embed") &&
+					!config.iframe_load_unchanged &&
+					this.getNextMediaURL(false) == activeElement.mediaUrl
+				) {
+					this.mediaLoadRetryAt = 0;
+					this.applyPendingPlaylistStyle();
+					this.updateInfoContainerVisibility(crossfadeMillis);
+					if (activeElement.tagName.toLowerCase() === "iframe") {
+						activeElement.style.pointerEvents = config.iframe_interaction ? "auto" : "none";
+					}
 					this.restartProgressBarAnimation();
 					return;
 				}
-				mediaEntityState = entity.state;
-			}
 
-			this.lastMediaUpdate = Date.now();
-			if (this.isPaused) {
-				this.mediaTimeElapsedBeforePause = 0;
-			}
-			const activeElement = this.getActiveMediaElement();
-			if (
-				(sourceType === "iframe" || sourceType === "embed") &&
-				!config.iframe_load_unchanged &&
-				this.getNextMediaURL(false) == activeElement.mediaUrl
-			) {
-				return;
-			}
-
-			let crossfadeMillis = 0;
-			if (eventType != "start") {
-				if (config.crossfade_time > 0) {
-					crossfadeMillis = Math.round(config.crossfade_time * 1000);
+				const screensaverSessionId = this.screensaverSessionId;
+				const updateElement = this.getInactiveMediaElement();
+				const element = await this.updateMedia(updateElement);
+				if (!this.screensaverRunning() || this.screensaverSessionId !== screensaverSessionId) {
+					if (element) {
+						this.releaseMediaElement(element);
+					}
+					if (this.screensaverRunning()) {
+						this.mediaLoadRetryAt = Date.now();
+					}
+					return;
 				}
-				if (eventType == "user_action" && crossfadeMillis > 250) {
-					crossfadeMillis = 250;
+				if (!element) {
+					this.mediaLoadRetryAt = Date.now() + mediaLoadRetryDelay;
+					if (this.isPlaylistActive()) {
+						// Do not revert to the previous item: that would retry the failing item forever.
+						// Exhaust the current item's cycles so the next retry advances to the next item.
+						this.skipCurrentPlaylistItem();
+					}
+					return;
 				}
+				this.mediaLoadRetryAt = 0;
+				this._switchActiveMedia(element, crossfadeMillis, keepDisplayTimer);
+			} finally {
+				this.updatingMedia = false;
 			}
-
-			const screensaverSessionId = this.screensaverSessionId;
-			const updateElement = this.getInactiveMediaElement();
-			const element = await this.updateMedia(updateElement);
-			if (!this.screensaverRunning() || this.screensaverSessionId !== screensaverSessionId) {
-				if (element) {
-					this.releaseMediaElement(element);
-				}
-				if (this.screensaverRunning()) {
-					this.mediaLoadRetryAt = Date.now();
-				}
-				return;
-			}
-			if (!element) {
-				this.mediaLoadRetryAt = Date.now() + mediaLoadRetryDelay;
-				return;
-			}
-			this.mediaLoadRetryAt = 0;
-			this._switchActiveMedia(element, crossfadeMillis);
 		}
 
-		_switchActiveMedia(newElement, crossfadeMillis = null) {
-			this.lastMediaUpdate = Date.now();
-			if (this.isPaused) {
-				// Case of calls to nextImage()/previousImage() when slideshow is paused.
-				// Preserve paused state.
-				this.mediaTimeElapsedBeforePause = 0;
+		_switchActiveMedia(newElement, crossfadeMillis = null, keepDisplayTimer = false) {
+			// Apply the new playlist item's styles at the moment its media is switched in
+			this.applyPendingPlaylistStyle();
+			if (!keepDisplayTimer) {
+				this.lastMediaUpdate = Date.now();
+				if (this.isPaused) {
+					// Case of calls to nextImage()/previousImage() when slideshow is paused.
+					// Preserve paused state.
+					this.mediaTimeElapsedBeforePause = 0;
+				}
 			}
 			this.imageOneContainer.style.transition = `opacity ${crossfadeMillis}ms ease-in-out`;
 			this.imageTwoContainer.style.transition = `opacity ${crossfadeMillis}ms ease-in-out`;
@@ -5128,6 +5768,7 @@ function initWallpanel() {
 			if (curActiveContainer.style.opacity != 0) {
 				curActiveContainer.style.opacity = 0;
 			}
+			this.updateInfoContainerVisibility(crossfadeMillis);
 
 			if (newMedia.tagName.toLowerCase() == "iframe" && config.iframe_interaction) {
 				newMedia.style.pointerEvents = "auto";
@@ -5139,7 +5780,9 @@ function initWallpanel() {
 			this.setMediaDimensions();
 			this.setImageURLEntityState();
 			this.startPlayingActiveMedia();
-			this.restartProgressBarAnimation();
+			if (!keepDisplayTimer) {
+				this.restartProgressBarAnimation();
+			}
 			this.restartKenBurnsEffect();
 
 			const wp = this;
@@ -5148,9 +5791,34 @@ function initWallpanel() {
 				// A rapid manual switch may reuse this buffer before the old fade timer
 				// fires. Only release it while it is still the inactive buffer.
 				if (curMedia === wp.getInactiveMediaElement()) {
-					wp.releaseMediaElement(curMedia);
+					wp.finishMediaFadeout(curMedia);
 				}
 			}, crossfadeMillis);
+		}
+
+		finishMediaFadeout(mediaElement) {
+			if (config.release_inactive_media !== false) {
+				this.releaseMediaElement(mediaElement);
+				return;
+			}
+
+			// Some TV browsers stutter after repeatedly unloading image buffers. Keep
+			// their sources until reuse, but still stop invisible video/camera playback.
+			try {
+				if (mediaElement.tagName.toLowerCase() === "ha-camera-stream") {
+					const [player, video] = getHaCameraStreamPlayerAndVideo(mediaElement);
+					if (video) {
+						video.pause();
+					}
+					if (player && typeof player.stop === "function") {
+						player.stop();
+					}
+				} else if (typeof mediaElement.pause === "function") {
+					mediaElement.pause();
+				}
+			} catch (error) {
+				logger.debug(error);
+			}
 		}
 
 		setupScreensaver() {
@@ -5178,7 +5846,14 @@ function initWallpanel() {
 			this.currentHeight = this.screensaverContainer.clientHeight;
 
 			this.setDefaultStyle();
-			updateConfig();
+			// The start switch owns the first slide; a reconfigure callback must not
+			// load it first and bypass initialization of the playlist's cycle counter.
+			this.startingScreensaver = true;
+			try {
+				updateConfig();
+			} finally {
+				this.startingScreensaver = false;
+			}
 
 			if (!isActive()) {
 				logger.debug("Wallpanel not active, not starting screensaver");
@@ -5190,6 +5865,11 @@ function initWallpanel() {
 			// Lock scroll before entity state / navigation so HA re-renders
 			// don't briefly show a scrollbar during the transition.
 			document.documentElement.style.overflow = "hidden";
+
+			// Modal dialogs live above every z-index and make the dashboard inert.
+			// Only dismiss the existing dialog at startup; cards may open new ones
+			// while the screensaver is running with content_interaction enabled.
+			this.closeMoreInfoDialog();
 
 			const activeElement = this.getActiveMediaElement();
 			if (activeElement == this.imageOne) {
@@ -5258,6 +5938,7 @@ function initWallpanel() {
 
 			if (!config.screensaver_underlay) {
 				// In underlay mode the media was already shown by showUnderlayMedia().
+				this.removeAttribute("inert");
 				this.style.zIndex = config.z_index;
 				this.style.pointerEvents = "auto";
 				this.style.visibility = "visible";
@@ -5289,6 +5970,7 @@ function initWallpanel() {
 		// pass through to the cards) and fade HA's backgrounds out over it.
 		showUnderlayMedia(screensaverSessionId) {
 			applyUnderlayContainerStyle();
+			this.removeAttribute("inert");
 			this.style.pointerEvents = "none";
 			this.style.transition = "";
 			this.style.visibility = "visible";
@@ -5322,6 +6004,10 @@ function initWallpanel() {
 			this.mediaLoadRetryAt = 0;
 			this.screensaverStartedAt = null;
 			this.screensaverStoppedAt = Date.now();
+
+			// pointer-events: none on the host can be overridden by descendants.
+			// Disable the whole subtree, including controls inside shadow roots.
+			this.setAttribute("inert", "");
 
 			if (fadeOutTime > 0) {
 				setTimeout(
@@ -5443,7 +6129,7 @@ function initWallpanel() {
 				if (!this.isPaused && !this.updatingMedia && switchMedia) {
 					this.switchActiveMedia("display_time_elapsed");
 				}
-				if (now - this.lastMediaListUpdate >= config.media_list_update_interval * 1000) {
+				if (this.isMediaListUpdateDue(now)) {
 					this.updateMediaList(null, true);
 				}
 				if (this.imageOneContainer.style.visibility != "visible") {
@@ -5480,7 +6166,7 @@ function initWallpanel() {
 					if (!this.moreInfoDialogOpenedAt) {
 						this.moreInfoDialogOpenedAt = now;
 					} else if (now - this.moreInfoDialogOpenedAt >= config.close_more_info_dialog_time * 1000) {
-						dialog.close();
+						this.closeMoreInfoDialog();
 					}
 				} else {
 					this.moreInfoDialogOpenedAt = 0;
@@ -5749,16 +6435,28 @@ function initWallpanel() {
 					return;
 				}
 				let elements = [];
-				elements = elements.concat(this.__cards || []);
-				elements = elements.concat(this.__badges || []);
-				elements = elements.concat(this.__views || []);
-				elements.push(this.shadowRoot.getElementById("wallpanel-screensaver-info-box-content"));
-				elements.push(this.shadowRoot.getElementById("wallpanel-screensaver-fixed-info-box-content"));
+				// Cards hidden by a playlist item (show_cards: false / hide_cards: true) must not
+				// swallow taps, otherwise the screensaver cannot be dismissed where they would be.
+				const cardsHidden = config.show_cards === false || config.hide_cards === true;
+				if (!cardsHidden) {
+					elements = elements.concat(this.__cards || []);
+					elements = elements.concat(this.__badges || []);
+					elements = elements.concat(this.__views || []);
+					elements.push(this.shadowRoot.getElementById("wallpanel-screensaver-info-box-content"));
+					elements.push(this.shadowRoot.getElementById("wallpanel-screensaver-fixed-info-box-content"));
+				}
 				if (config.image_info_template == "analyze") {
 					elements.push(this.imageOneInfo);
 					elements.push(this.imageTwoInfo);
 				}
 				for (let i = 0; i < elements.length; i++) {
+					if (!elements[i]) {
+						continue;
+					}
+					const computedStyle = window.getComputedStyle(elements[i]);
+					if (computedStyle.display === "none" || computedStyle.visibility === "hidden") {
+						continue;
+					}
 					const pos = elements[i].getBoundingClientRect();
 					logger.debug("Event position:", elements[i], x, y, pos.left, pos.right, pos.top, pos.bottom);
 					if (x >= pos.left && x <= pos.right && y >= pos.top && y <= pos.bottom) {
@@ -5855,6 +6553,8 @@ function initWallpanel() {
 		customElements.define("wallpanel-view", WallpanelView);
 	}
 	wallpanelContainer = document.createElement("wallpanel-view-container");
+	// Avoid incorrect stacking in Firefox when home-assistant-main uses isolation: isolate.
+	wallpanelContainer.style.display = "block";
 	wallpanel = document.createElement("wallpanel-view");
 	applyUnderlayContainerStyle();
 	wallpanelContainer.appendChild(wallpanel);
@@ -5918,6 +6618,23 @@ function reconfigure() {
 	}
 }
 
+function isMoreInfoLocationChange(previousLocation, nextLocation) {
+	if (!previousLocation || !nextLocation) {
+		return false;
+	}
+	const previousUrl = new URL(previousLocation);
+	const nextUrl = new URL(nextLocation);
+	let moreInfoChanged = false;
+	for (const parameter of ["more-info-entity-id", "more-info-view"]) {
+		if (previousUrl.searchParams.get(parameter) !== nextUrl.searchParams.get(parameter)) {
+			moreInfoChanged = true;
+		}
+		previousUrl.searchParams.delete(parameter);
+		nextUrl.searchParams.delete(parameter);
+	}
+	return moreInfoChanged && previousUrl.href === nextUrl.href;
+}
+
 function locationChanged() {
 	logger.debug(`Location changed from '${currentLocation}' to '${window.location.href}'`);
 
@@ -5925,6 +6642,9 @@ function locationChanged() {
 		return;
 	}
 
+	// HA syncs more-info dialogs to the URL, including restoring it after a
+	// close. This is dialog state, not navigation away from the screensaver.
+	const moreInfoLocationChange = isMoreInfoLocationChange(currentLocation, window.location.href);
 	currentLocation = window.location.href;
 
 	// The screensaver navigated here itself (screensaver_start_navigation_path).
@@ -5935,7 +6655,8 @@ function locationChanged() {
 		wallpanel &&
 		wallpanel.screensaverRunning &&
 		wallpanel.screensaverRunning() &&
-		config.stop_screensaver_on_location_change
+		config.stop_screensaver_on_location_change &&
+		!moreInfoLocationChange
 	) {
 		if (screensaverNavigation) {
 			if (wallpanel.screensaverStopNavigationPathTimeout) {

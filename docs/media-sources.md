@@ -2,10 +2,23 @@
 The media source for the screensaver slideshow is configured by `image_url`.
 This can be any HTTP URL, a Home Assistant media-source URL or a Home Assistant entity that has the `entity_picture` attribute.
 
-The default value of `image_url` is `http://picsum.photos/${width}/${height}?random=${timestamp}`.
+The default value of `image_url` is `https://picsum.photos/${width}/${height}?random=${timestamp}`.
 
 ## HTTP URL
 Media can be retrieved from an HTTP URL.
+
+By default, `media_type: auto` tries the current image or video element and, if loading fails, tries the other type. If both attempts fail, the error includes the details of both attempts. A video format error can therefore be the result of a failed image request rather than a video URL.
+
+For a URL known to provide images, set `media_type: image` to skip the video attempt:
+
+```yaml
+wallpanel:
+  enabled: true
+  image_url: 'https://picsum.photos/${width}/${height}?random=${timestamp}'
+  media_type: image
+```
+
+Use `media_type: video` for a URL known to provide video. This setting applies only to ordinary HTTP URLs; Home Assistant media sources, media entities, Unsplash API, Immich, iframe and embed sources retain their own type handling. It does not fix an unavailable image provider or bypass browser network restrictions. `force_load_media_with_fetch` changes how media is downloaded and still respects `media_type`.
 
 The following variables can be used in HTTP URLs:
 - `${timestamp}` = current unix timestamp
@@ -31,6 +44,8 @@ image_info_template: '<span style="color:#990000">//</span> ${description|alt_de
 ```
 
 See [Unsplash API documentation (Get a random photo)](https://unsplash.com/documentation#get-a-random-photo) for details.
+
+The fetched media list is stored in the browser's `localStorage` and reused after a page reload until `media_list_update_interval` has elapsed, so reloading a dashboard does not use up additional API requests.
 
 ## Local Media Source
 
@@ -203,6 +218,8 @@ For faster exclusion filtering, the API key can grant `tag.read` and `user.read`
 If these lookups fail, or an asset belongs to another account in a shared album, WallPanel checks individual asset details instead.
 You can select media elements that contain certain people with the configuration option `immich_persons`.
 Or show immich memories by setting `immich_memories` to `true`.
+Memories follow the browser's local calendar date. The media list refreshes when the local date changes, even if `media_list_update_interval` has not elapsed.
+You can filter media items by capture date using `immich_taken_after` and `immich_taken_before` (ISO 8601 timestamps, e.g. `2013-10-01T00:00:00.000Z`).
 With the config option `immich_resolution` (`preview` / `original`) you can select the resolution of the images. 
 
 Example using album names:
@@ -278,3 +295,38 @@ For example:
 ```yaml
 image_url: embed+https://external.source.test/embed.pdf
 ```
+
+## Playlists
+
+You can sequence multiple media sources into an automated playlist using the `playlist` configuration option.
+WallPanel will cycle through each item in the playlist according to the specified number of `cycles` before advancing to the next source in the list.
+
+Each item in `playlist` can define:
+
+- `image_url`: Media source URL. May be omitted for items that inherit the top-level source.
+- `cycles`: Number of slides to show before switching to the next playlist item (default: `1`). One cycle is one displayed slide, not a full pass through the item's media list. An item that fails to load is skipped.
+- Optional per-item overrides: `display_time`, `crossfade_time`, `show_cards` (set `false` to hide card overlay during item), `image_fit_landscape`, `image_fit_portrait`, `iframe_interaction`, Immich parameters (`immich_album_names`, etc.).
+
+Example:
+```yaml
+wallpanel:
+  enabled: true
+  playlist:
+    # Show 2 images from Unsplash
+    - image_url: "https://api.unsplash.com/photos/random?client_id=YOUR_ACCESS_KEY&query=nature"
+      cycles: 2
+      display_time: 15
+    # Then show 2 photos from Immich
+    - image_url: "immich+https://immich.your.domain/api"
+      immich_api_keys:
+        - YOUR_API_KEY
+      immich_album_names:
+        - "Favorites"
+      cycles: 2
+      display_time: 15
+    # Then show a clock webpage in an iframe for 1 cycle with extended duration
+    - image_url: "iframe+https://projects.sntosh.in/clock/"
+      cycles: 1
+      display_time: 45
+```
+

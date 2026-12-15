@@ -29,6 +29,7 @@ You can set the following configuration parameters for every individual Home Ass
 | fade_out_time_browser_mod_popup  | Screensaver fade-out time in seconds when the screensaver is stopped because of an browser mod popup.  | 1.0       |
 | fade_out_time_interaction        | Screensaver fade-out time in seconds when the screensaver is stopped because of user input.            | 0.3       |
 | crossfade_time                   | Crossfade duration in seconds for screensaver images.                                                  | 3.0       |
+| release_inactive_media           | Unload faded-out media to free memory. Set to `false` to try retaining media until buffer reuse if crossfades stutter on a TV browser. Videos and camera playback still stop after fading out; media is always released when the screensaver stops or disconnects. Retaining media can use more memory. | true |
 | display_time                     | Duration in seconds after which the next screensaver image will be shown.                              | 15.0      |
 | keep_screen_on_time              | Time in seconds for how long to prevent screen to dimm or lock (0 = disabled).                         | 0         |
 | black_screen_after_time          | Time in seconds after which the screensaver will show just a black screen (0 = disabled).              | 0         |
@@ -47,6 +48,8 @@ You can set the following configuration parameters for every individual Home Ass
 | disable_context_menu             | Disable context menu while screensaver is running?                                                     | false     |
 | show_images                      | Show images if screensaver is active?                                                                  | true      |
 | image_url                        | Fetch screensaver media files from this URL. See [Media Sources](media-sources.md) for details.        | See [Media Sources](media-sources.md) |
+| playlist                         | Ordered list of media sources to sequence through. See [Playlists](media-sources.md#playlists) for details. | []        |
+| media_type                       | Media type for ordinary HTTP URLs: `auto`, `image` or `video`. An explicit type disables image/video fallback. Other media sources use their own type information. | auto |
 | force_load_media_with_fetch      | Enforce media loading through `fetch()` instead of setting the elements `src` attribute.               | false     |
 | image_url_entity                 | An entity of type 'input_text' in which the URL of the current screen saver image is stored. If browser_mod is installed, `${browser_id}` will be replaced with Browser ID (see [Browser Mod](browser-mod.md#placeholder-browser_id)). |        |
 | media_entity_load_unchanged      | Should a new image be fetched from the entity after the display time has expired, even if the entity's state remains unchanged? | true      |
@@ -61,6 +64,8 @@ You can set the following configuration parameters for every individual Home Ass
 | immich_persons                   | Display media only featuring the specified people.                                                     | []        |
 | immich_memories                  | Display only today’s memories.                                                                         | false     |
 | immich_favorites                 | Display only media marked as favorite.                                                                 | false     |
+| immich_taken_after               | Display only media taken after the specified ISO 8601 date/time (e.g. `2013-10-01T00:00:00.000Z`). Invalid date values cause an error when loading media. |           |
+| immich_taken_before              | Display only media taken before the specified ISO 8601 date/time (e.g. `2025-12-31T23:59:59.999Z`). Invalid date values cause an error when loading media. |           |
 | immich_resolution                | The resolution to use for loading media from immich (possible values are: `preview` / `original`).     | preview   |
 | exclude_filenames                | List of regular expressions for excluding files and directories from media sources. See [Media Sources](media-sources.md#exclude-files) for details. | []        |
 | exclude_media_types              | List of media types to exlcude media sources. See [Media Sources](media-sources.md#exclude-files) for details. | []        |
