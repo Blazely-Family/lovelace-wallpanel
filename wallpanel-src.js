@@ -3,7 +3,7 @@
  * Released under the GNU General Public License v3.0
  */
 
-const version = "4.69.1-blazely.3";
+const version = "4.69.1-blazely.5";
 const mediaLoadRetryDelay = 1000;
 const mediaListRetryDelay = 3000;
 const mediaListRateLimitRetryDelay = 60000;
@@ -74,8 +74,8 @@ const defaultConfig = {
 	immich_taken_after: "",
 	immich_taken_before: "",
 	immich_resolution: "preview",
-	image_fit_landscape: "cover", // cover / contain
-	image_fit_portrait: "contain", // cover / contain
+	image_fit_landscape: "cover", // cover / contain / fill
+	image_fit_portrait: "contain", // cover / contain / fill
 	calculate_media_size: true,
 	media_horizontal_align: "center", // left / center / right
 	media_vertical_align: "middle", // top / middle  / bottom
@@ -5458,6 +5458,10 @@ function initWallpanel() {
 			activeElem.style.left = "0px";
 			activeElem.style.top = "0px";
 			activeElem.style.objectFit = mediaFit;
+			if (mediaElem !== activeElem) {
+				// Camera streams: the visible <video> sits inside ha-camera-stream, so fit it too
+				mediaElem.style.objectFit = mediaFit;
+			}
 			const availWidth = this.screensaverContainer.clientWidth;
 			const availHeight = this.screensaverContainer.clientHeight;
 			let setHeight = availHeight;
@@ -5468,7 +5472,10 @@ function initWallpanel() {
 			let setLeft = 0;
 
 			logger.debug(`Available size is ${availWidth}x${availHeight}, media size is ${width}x${height}`);
-			if (width && height) {
+			if (mediaFit == "fill") {
+				// Stretch: fill the whole screen, ignoring the media's aspect ratio (nothing hidden)
+				logger.debug("Stretching media to the available size");
+			} else if (width && height) {
 				const ratioWidth = availWidth / width;
 				const ratioHeight = availHeight / height;
 				const diffWidth = availWidth - width * ratioHeight;

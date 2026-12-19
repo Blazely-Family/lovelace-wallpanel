@@ -71,8 +71,8 @@ You can set the following configuration parameters for every individual Home Ass
 | exclude_filenames                | List of regular expressions for excluding files and directories from media sources. See [Media Sources](media-sources.md#exclude-files) for details. | []        |
 | exclude_media_types              | List of media types to exlcude media sources. See [Media Sources](media-sources.md#exclude-files) for details. | []        |
 | exclude_media_orientation        | Media orientation to exlcude. See [Media Sources](media-sources.md#exclude-files) for details.         |            |
-| image_fit_landscape              | How to adjust a media item in landscape mode to fit the available space (cover or contain).            | cover      |
-| image_fit_portrait               | How to adjust a media item in portrait mode to fit the available space (cover or contain).             | contain    |
+| image_fit_landscape              | How to adjust a media item in landscape mode to fit the available space (cover, contain, or fill to stretch it to the screen).            | cover      |
+| image_fit_portrait               | How to adjust a media item in portrait mode to fit the available space (cover, contain, or fill to stretch it to the screen).             | contain    |
 | media_horizontal_align           | Determines how media items are aligned horizontally on the screen (left, center, or right).            | center     |
 | media_vertical_align             | Determines how media items are aligned vertically on the screen (top, middle, or bottom).              | middle     |
 | calculate_media_size             | Calculate media container sizes.                                                                       | true       |
