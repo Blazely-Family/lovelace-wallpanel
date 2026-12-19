@@ -3148,6 +3148,12 @@ function initWallpanel() {
 
 		restartKenBurnsEffect() {
 			if (!config.image_animation_ken_burns || !config.image_animation_ken_burns_animations.length) {
+				// The new media has no zoom (e.g. a camera profile took over), so freeze the
+				// outgoing photo's zoom where it is instead of letting it keep zooming while it fades out.
+				const outgoingElement = this.getInactiveMediaElement();
+				if (outgoingElement) {
+					outgoingElement.style.animationPlayState = "paused";
+				}
 				return;
 			}
 			const activeElement = this.getActiveMediaElement();
