@@ -5,6 +5,7 @@ You can set the following configuration parameters for every individual Home Ass
 | ---------------------------------| ------------------------------------------------------------------------------------------------------ | --------- |
 | enabled                          | Enable WallPanel? <br>*You will need to set this to **true** to activate the wall panel for the dashboard.* | false   |
 | enabled_on_views                 | Enable WallPanel on the named views (path) only. See [Enable WallPanel on specific Views](configuration.md#enable-wallpanel-on-specific-views) for details. | []   |
+| disabled_on_views                | Disable WallPanel on the named views (path). Applied after `enabled_on_views`. See [Enable WallPanel on specific Views](configuration.md#enable-wallpanel-on-specific-views). | []   |
 | debug                            | Enable debug mode?                                                                                     | false     |
 | wait_for_browser_mod_time        | How long to wait for browser_mod to be available (in seconds)? This config attribute can only be set in the main configuration and not in profiles, user-specific or device-specific. | 0.25      |
 | log_level_console                | Log level to use for logging to the browser console (error / warning / info / debug).                  | info      |
@@ -367,3 +368,12 @@ https://hass:8123/dashboard-test/1
 ```
 
 If you leave the list empty, WallPanel will be enabled on all views by default.
+
+To do the opposite, use `disabled_on_views`: WallPanel is enabled everywhere except the listed view paths.
+
+```yaml
+wallpanel:
+  enabled: true
+  disabled_on_views:
+    - night
+```
