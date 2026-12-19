@@ -3,7 +3,7 @@
  * Released under the GNU General Public License v3.0
  */
 
-const version = "4.69.1-blazely.2";
+const version = "4.69.1-blazely.3";
 const mediaLoadRetryDelay = 1000;
 const mediaListRetryDelay = 3000;
 const mediaListRateLimitRetryDelay = 60000;
@@ -11,6 +11,7 @@ const maxMediaListRateLimitRetryDelay = 3600000;
 const defaultConfig = {
 	enabled: false,
 	enabled_on_views: [],
+	disabled_on_views: [],
 	debug: false,
 	wait_for_browser_mod_time: 0.25,
 	log_level_console: "info",
@@ -1291,6 +1292,16 @@ function isActive() {
 		!config.enabled_on_views.includes(activeTab)
 	) {
 		logger.debug(`Wallpanel not enabled on current tab ${activeTab}`);
+		return false;
+	}
+	// Exclusion list: WallPanel stays off on these views; everywhere else follows enabled_on_views
+	if (
+		config.disabled_on_views &&
+		config.disabled_on_views.length > 0 &&
+		activeTab &&
+		config.disabled_on_views.includes(activeTab)
+	) {
+		logger.debug(`Wallpanel disabled on current tab ${activeTab}`);
 		return false;
 	}
 	if (config.disable_screensaver_when_assist_active) {
