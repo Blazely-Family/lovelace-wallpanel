@@ -3,7 +3,7 @@
  * Released under the GNU General Public License v3.0
  */
 
-const version = "4.69.1-blazely.3";
+const version = "4.69.1-blazely.4";
 const mediaLoadRetryDelay = 1000;
 const mediaListRetryDelay = 3000;
 const mediaListRateLimitRetryDelay = 60000;
@@ -3148,6 +3148,12 @@ function initWallpanel() {
 
 		restartKenBurnsEffect() {
 			if (!config.image_animation_ken_burns || !config.image_animation_ken_burns_animations.length) {
+				// The new media has no zoom (e.g. a camera profile took over), so freeze the
+				// outgoing photo's zoom where it is instead of letting it keep zooming while it fades out.
+				const outgoingElement = this.getInactiveMediaElement();
+				if (outgoingElement) {
+					outgoingElement.style.animationPlayState = "paused";
+				}
 				return;
 			}
 			const activeElement = this.getActiveMediaElement();
