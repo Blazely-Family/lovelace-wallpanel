@@ -3,7 +3,7 @@
  * Released under the GNU General Public License v3.0
  */
 
-const version = "4.69.1-blazely.1";
+const version = "4.69.1-blazely.2";
 const mediaLoadRetryDelay = 1000;
 const mediaListRetryDelay = 3000;
 const mediaListRateLimitRetryDelay = 60000;
@@ -5227,11 +5227,15 @@ function initWallpanel() {
 				attributesToMediaInfoCache();
 				element = this.replaceMediaElement(element, "ha-camera-stream");
 				element.style.visibility = "hidden";
+				// Camera streams (WebRTC) ignore video.volume on Android WebViews, so
+				// volume 0 alone still plays sound. Mute the stream itself instead.
+				const muteCameraStream = !(config.video_volume > 0);
 				Object.assign(element, {
 					hass: this.__hass,
 					stateObj: this.__hass.states[mediaEntity],
 					"allow-exoplayer": false,
-					controls: false
+					controls: false,
+					muted: muteCameraStream
 				});
 
 				return new Promise((resolve, reject) => {
@@ -5253,7 +5257,7 @@ function initWallpanel() {
 						}
 						player.style.height = "100%";
 						video.autoplay = false;
-						video.muted = false;
+						video.muted = muteCameraStream;
 						video.volume = config.video_volume;
 						video.style.maxHeight = "100%";
 						video.style.height = "100%";
