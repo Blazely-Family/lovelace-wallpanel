@@ -3,7 +3,7 @@
  * Released under the GNU General Public License v3.0
  */
 
-const version = "4.69.1-blazely.5";
+const version = "4.69.1-blazely.6";
 const mediaLoadRetryDelay = 1000;
 const mediaListRetryDelay = 3000;
 const mediaListRateLimitRetryDelay = 60000;
@@ -3148,8 +3148,19 @@ function initWallpanel() {
 
 		restartKenBurnsEffect() {
 			if (!config.image_animation_ken_burns || !config.image_animation_ken_burns_animations.length) {
-				// The new media has no zoom (e.g. a camera profile took over), so freeze the
-				// outgoing photo's zoom where it is instead of letting it keep zooming while it fades out.
+				// The new media has no zoom (e.g. a camera profile took over).
+				// 1. Cancel a zoom that a photo switch moments ago scheduled but has not started yet.
+				if (this.kenburnsDelayStartTimer) {
+					clearTimeout(this.kenburnsDelayStartTimer);
+					this.kenburnsDelayStartTimer = null;
+				}
+				// 2. Make sure the new media itself does not zoom (it may have inherited a zoom from
+				//    the photo element it replaced mid-crossfade, see replaceMediaElement()).
+				const incomingElement = this.getActiveMediaElement();
+				if (incomingElement) {
+					incomingElement.style.animation = "none";
+				}
+				// 3. Freeze the outgoing photo's zoom where it is instead of letting it keep zooming while it fades out.
 				const outgoingElement = this.getInactiveMediaElement();
 				if (outgoingElement) {
 					outgoingElement.style.animationPlayState = "paused";
@@ -3286,6 +3297,9 @@ function initWallpanel() {
 			[...mediaElement.attributes]
 				.filter((attr) => attr.name != "src")
 				.forEach((attr) => newMediaElement.setAttribute(attr.name, attr.value));
+			// The copied style attribute can carry the old element's Ken Burns zoom. The new element
+			// must start still; restartKenBurnsEffect() adds a zoom later if its config wants one.
+			newMediaElement.style.animation = "none";
 
 			newMediaElement.mediaUrl = mediaElement.mediaUrl;
 			newMediaElement.infoCacheUrl = mediaElement.infoCacheUrl;
