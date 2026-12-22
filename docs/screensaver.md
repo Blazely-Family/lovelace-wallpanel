@@ -134,6 +134,19 @@ wallpanel:
 
 Only numbers can fade. Images (textures, gradients) in such a rule switch at once.
 
+### Events for cards
+When an underlay screensaver stops, WallPanel fires a `wallpanel-screensaver-stopping` event on `window`
+before it switches the sections back. `event.detail.switchTime` is the content fade time in seconds (`0` when
+the screensaver stops at once). A card can listen for it to start its own exit animation together with the
+fade, instead of waiting for the `(wallpanel-screensaver)` media query to change.
+
+```js
+window.addEventListener("wallpanel-screensaver-stopping", (event) => {
+  const seconds = event.detail.switchTime;
+  // start fading out screensaver-only content over `seconds`
+});
+```
+
 Avoid `backdrop-filter` (blur) on cards: with a moving slideshow behind them it is recalculated on every
 frame and is expensive on low-power devices.
 

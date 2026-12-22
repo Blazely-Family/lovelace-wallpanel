@@ -3,7 +3,7 @@
  * Released under the GNU General Public License v3.0
  */
 
-const version = "4.69.1-blazely.6";
+const version = "4.69.1-blazely.7";
 const mediaLoadRetryDelay = 1000;
 const mediaListRetryDelay = 3000;
 const mediaListRateLimitRetryDelay = 60000;
@@ -6076,6 +6076,11 @@ function initWallpanel() {
 				// Switch the sections back with a fade no longer than the media fade-out.
 				const contentFadeTime =
 					fadeOutTime > 0 ? Math.min(Math.max(0, config.screensaver_underlay_content_fade_time), fadeOutTime) : 0;
+				// Tell cards the screensaver is stopping before the sections switch, so they can
+				// start their own exit together with the fade (switchTime is in seconds).
+				window.dispatchEvent(
+					new CustomEvent("wallpanel-screensaver-stopping", { detail: { switchTime: contentFadeTime } })
+				);
 				switchUnderlaySections(false, contentFadeTime, () => !this.screensaverRunning());
 			} else {
 				if (underlay) {
