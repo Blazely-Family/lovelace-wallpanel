@@ -5,20 +5,22 @@ What it does:
     -beta), and picks the highest. Then decides:
       - "merge"         the release isn't in our branch yet
       - "release_only"  it is merged (e.g. someone fixed a conflict by hand)
-                        but we never published a fork release for it
+                        but we never published a fork release for it, or a
+                        merged fork change bumped the version in the version
+                        files to one that has no tag yet
       - "none"          nothing to do
     Upstream tags are fetched into refs/fork-sync/ so they never mix with
     our own tags.
 
 Inputs (state):  nothing.
-Inputs (config): upstream_repo, version_format, release.mode
+Inputs (config): upstream_repo, version_format, tag_prefix, version_files, release.mode
 Inputs (env):    FORK_SYNC_UPSTREAM_URL (optional, tests only: use this
                  git URL instead of github.com/<upstream_repo>)
 Outputs (state): action, upstream_tag, upstream_version, upstream_sha
 """
 import os
 
-from common import fork_version_regex, git, log, parse_release_tag, run as run_cmd
+from common import fork_version_regex, git, log, parse_release_tag, read_version, run as run_cmd
 
 NAME = "find_upstream_release"
 
@@ -47,6 +49,19 @@ def already_released(config, upstream_version):
     return False
 
 
+def has_unreleased_version_bump(config, upstream_version):
+    """True if a version file holds a fork version of this upstream release
+    that has no tag yet (a fork change was merged with a version bump)."""
+    pattern = fork_version_regex(config["version_format"], upstream_version)
+    prefix = config.get("tag_prefix", "v")
+    tags = set(git("tag", "--list").splitlines())
+    for file_config in config.get("version_files", []):
+        version = read_version(file_config)
+        if pattern.fullmatch(version) and f"{prefix}{version}" not in tags:
+            return True
+    return False
+
+
 def is_in_our_branch(sha):
     """True if the upstream commit is already part of our branch."""
     code, _ = run_cmd(["git", "merge-base", "--is-ancestor", sha, "HEAD"], check=False)
@@ -68,7 +83,10 @@ def run(state, config):
 
     if not is_in_our_branch(sha):
         state["action"] = "merge"
-    elif config["release"]["mode"] != "branch_only" and not already_released(config, state["upstream_version"]):
+    elif config["release"]["mode"] != "branch_only" and (
+        not already_released(config, state["upstream_version"])
+        or has_unreleased_version_bump(config, state["upstream_version"])
+    ):
         state["action"] = "release_only"
     else:
         state["action"] = "none"
