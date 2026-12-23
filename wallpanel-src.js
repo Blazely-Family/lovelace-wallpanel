@@ -3,7 +3,7 @@
  * Released under the GNU General Public License v3.0
  */
 
-const version = "4.70.1-blazely.1";
+const version = "4.70.1-blazely.2";
 const mediaLoadRetryDelay = 1000;
 const mediaListRetryDelay = 3000;
 const mediaListRateLimitRetryDelay = 60000;
@@ -198,6 +198,23 @@ const screensaverButtonStyles = `
 		pointer-events: auto;
 	}
 `;
+
+// Blazely fork: find the screensaver button under a point by position.
+// In underlay mode the screensaver (and its button layer) sits behind the live
+// dashboard, so a tap's event path never contains the button. Input: the
+// button elements and the tap's viewport x/y. Output: the button whose box
+// holds the point (the last one wins, matching the layer's stacking), or null.
+function findScreensaverButtonAt(buttons, x, y) {
+	if (x == null || y == null) return null;
+	let found = null;
+	for (const button of buttons) {
+		const box = button.getBoundingClientRect();
+		if (box.width > 0 && box.height > 0 && x >= box.left && x <= box.right && y >= box.top && y <= box.bottom) {
+			found = button;
+		}
+	}
+	return found;
+}
 
 let dashboardConfig = {};
 let config = {};
@@ -6673,8 +6690,13 @@ function initWallpanel() {
 			}
 
 			const path = evt.composedPath?.() || [];
-			const button =
+			let button =
 				this.screensaverButtonActions && path.find((element) => this.screensaverButtonActions.has(element));
+			if (!button && config.screensaver_underlay && this.screensaverButtonActions && !isKeyDown) {
+				// Underlay: the dashboard covers the buttons, so match the tap by position.
+				// Cards were already given first refusal above, as in the legacy touch zones.
+				button = findScreensaverButtonAt(this.screensaverButtonActions.keys(), x, y);
+			}
 			if (isKeyDown && evt.key === "Tab" && this.screensaverButtonLayer?.childElementCount) {
 				if (!path.includes(this)) {
 					evt.preventDefault();

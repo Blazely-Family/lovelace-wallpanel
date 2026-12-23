@@ -429,3 +429,22 @@ document.body.append(panel);
 		}
 	}
 );
+
+test("underlay mode finds a screensaver button by tap position (Blazely fork)", () => {
+	const start = source.indexOf("function findScreensaverButtonAt(");
+	const end = source.indexOf("\nlet dashboardConfig", start);
+	const findScreensaverButtonAt = new Function(`${source.slice(start, end)}\nreturn findScreensaverButtonAt;`)();
+	const box = (left, top, width, height) => ({
+		getBoundingClientRect: () => ({ left, top, width, height, right: left + width, bottom: top + height })
+	});
+	const left = box(0, 0, 150, 1000);
+	const right = box(850, 0, 150, 1000);
+	const hidden = box(0, 0, 0, 0);
+	assert.equal(findScreensaverButtonAt([left, right], 900, 500), right);
+	assert.equal(findScreensaverButtonAt([left, right], 20, 500), left);
+	assert.equal(findScreensaverButtonAt([left, right], 500, 500), null, "the middle is not a button");
+	assert.equal(findScreensaverButtonAt([hidden], 0, 0), null, "a zero-size button never matches");
+	assert.equal(findScreensaverButtonAt([left], undefined, undefined), null, "keyboard clicks have no position");
+	const overlap = box(100, 0, 100, 1000);
+	assert.equal(findScreensaverButtonAt([left, overlap], 120, 10), overlap, "the later button wins, like the stacking");
+});
