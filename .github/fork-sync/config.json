@@ -1,0 +1,24 @@
+{
+  "upstream_repo": "j-a-n/lovelace-wallpanel",
+  "branch": "main",
+  "version_format": "{upstream}-blazely.{n}",
+  "version_files": [
+    {
+      "path": "wallpanel-src.js",
+      "pattern": "const version = \"([^\"]+)\";"
+    }
+  ],
+  "generated_files": [
+    "wallpanel.js"
+  ],
+  "build_command": "npm ci && npm run build",
+  "checks": [
+    "node --test \"tests/*.test.cjs\""
+  ],
+  "release": {
+    "mode": "github_release"
+  },
+  "notify": [
+    "taz-personal"
+  ]
+}
