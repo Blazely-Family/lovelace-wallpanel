@@ -3,7 +3,7 @@
  * Released under the GNU General Public License v3.0
  */
 
-const version = "4.70.1-blazely.2";
+const version = "4.70.1-blazely.3";
 const mediaLoadRetryDelay = 1000;
 const mediaListRetryDelay = 3000;
 const mediaListRateLimitRetryDelay = 60000;
@@ -2251,6 +2251,7 @@ function initWallpanel() {
 			this.mediaListRetryAt = 0;
 			this.mediaListRetryTimer = null;
 			this.updatingMedia = false;
+			this.pendingReconfigureSwitch = false;
 			this.mediaLoadRetryAt = 0;
 			this.lastMediaUpdate = 0;
 			this.isPaused = false;
@@ -5775,7 +5776,14 @@ function initWallpanel() {
 				if (!this.screensaverRunning() || this.mediaPathLists.length < 2) return;
 			}
 			if (this.updatingMedia) {
-				logger.debug("Already switching media");
+				if (eventType === "reconfigure") {
+					// The source changed (e.g. profile_entity picked another camera) while media is
+					// still loading. Remember it so the newest source is shown once this switch ends.
+					this.pendingReconfigureSwitch = true;
+					logger.debug("Already switching media, queued reconfigure switch");
+				} else {
+					logger.debug("Already switching media");
+				}
 				return;
 			}
 			// Hold the lock across the entire switch (including any awaited list refresh) so
@@ -5947,7 +5955,22 @@ function initWallpanel() {
 				this._switchActiveMedia(element, crossfadeMillis, keepDisplayTimer);
 			} finally {
 				this.updatingMedia = false;
+				this.replayPendingReconfigureSwitch();
 			}
+		}
+
+		// Replays a reconfigure switch that arrived while another switch was loading.
+		// In: this.pendingReconfigureSwitch (set by switchActiveMedia). Out: one new switch, or nothing.
+		// Latest wins: the replay reads the config as it is now, so any number of source changes
+		// queued during one load collapse into a single switch to the newest source.
+		replayPendingReconfigureSwitch() {
+			if (!this.pendingReconfigureSwitch) return;
+			this.pendingReconfigureSwitch = false;
+			if (!this.screensaverRunning()) return;
+			logger.debug("Replaying queued reconfigure switch");
+			this.switchActiveMedia("reconfigure").catch((error) => {
+				logger.error("Queued reconfigure switch failed:", error);
+			});
 		}
 
 		_switchActiveMedia(newElement, crossfadeMillis = null, keepDisplayTimer = false) {
