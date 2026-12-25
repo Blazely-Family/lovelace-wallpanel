@@ -35,6 +35,7 @@
 		"test:dialogs": "node --test tests/more-info-dialog.test.cjs",
 		"test:interaction": "node --test tests/screensaver-interaction.test.cjs",
 		"test:underlay": "node --test tests/underlay-sections.test.cjs tests/underlay-settle.test.cjs",
-		"test:ken-burns": "node --test tests/ken-burns-keyframes.test.cjs"
+		"test:ken-burns": "node --test tests/ken-burns-keyframes.test.cjs",
+		"test:card-unload": "node --test tests/card-unload.test.cjs"
 	}
 }

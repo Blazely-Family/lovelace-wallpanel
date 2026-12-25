@@ -279,6 +279,25 @@ frame and is expensive on low-power devices.
 !!! note
     `screensaver_underlay` is applied when WallPanel starts. Reload the page after changing it.
 
+## Unloading cards during the screensaver (Blazely fork)
+Home Assistant keeps the cards of a hidden section connected, so they keep working while the screensaver
+covers them. For most cards that costs nothing, but a live camera card keeps receiving and decoding its
+stream, which can keep a low-power tablet busy the whole time the screensaver runs.
+
+`unload_cards_while_screensaver` lists card types to take out of the page while the screensaver runs:
+
+```yaml
+wallpanel:
+  unload_cards_while_screensaver:
+    - custom:advanced-camera-card
+```
+
+- Cards are matched by their `type`, as written in the dashboard (not case-sensitive), including cards inside stacks.
+- WallPanel checks once a second while the screensaver runs, so cards on a view it navigates to are unloaded too.
+- When the screensaver stops, every card goes back where it was and starts again (a camera reconnects in about a second).
+- A card that should stay on screen during the screensaver (for example in a `wallpanel_screensaver: show` section)
+  is unloaded too if its type is listed, so only list types you don't want shown on the screensaver.
+
 ## Tracking the current displayed media in an entity
 You can create an input_text helper in HA and set the configuration option `image_url_entity` to this entity id.
 Make sure that the maximum length is not too short so that the image URL fits in (note that the default maximum length for input_text helpers created from the HA web interface is 100 characters, but you can create your own input_text in `configuration.yaml` of maximum length 255). In case the image path is too long for the helper, you will get a warning in HA logs (sounding like `Invalid value: ... (length range 0 - 100)`) and the entity will not get updated.

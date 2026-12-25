@@ -3,7 +3,7 @@
  * Released under the GNU General Public License v3.0
  */
 
-const version = "4.70.2-blazely.2";
+const version = "4.70.2-blazely.3";
 const mediaLoadRetryDelay = 1000;
 const mediaListRetryDelay = 3000;
 const mediaListRateLimitRetryDelay = 60000;
@@ -30,6 +30,7 @@ const defaultConfig = {
 	screensaver_underlay: false,
 	screensaver_underlay_content_fade_time: 0.5,
 	screensaver_underlay_style: "",
+	unload_cards_while_screensaver: [],
 	idle_time: 15,
 	fade_in_time: 3.0,
 	fade_out_time_motion_detected: 1.0,
@@ -1821,6 +1822,74 @@ function installUnderlaySectionConfigHook(sectionClass, transform) {
 }
 // underlay-sections:end
 
+// card-unload:begin (self-contained, exercised by tests/card-unload.test.cjs)
+// Blazely fork: take chosen dashboard cards out of the page while the screensaver runs.
+// Home Assistant keeps cards in a hidden section connected, so a live camera card keeps
+// receiving and decoding its stream behind the screensaver. Taking the card's hui-card
+// host out of the page disconnects it, which closes the stream; putting it back restarts it.
+// Each unloaded card leaves a comment in its place, so it goes back exactly where it was.
+
+// Input: a list of card types as written in the dashboard ("custom:advanced-camera-card").
+// Output: a Set of lower-case types; anything that isn't a non-empty string is dropped.
+function normalizeUnloadCardTypes(types) {
+	return new Set(
+		[]
+			.concat(types || [])
+			.filter((type) => typeof type === "string" && type.trim())
+			.map((type) => type.trim().toLowerCase())
+	);
+}
+
+// Input: a root node and a Set of card types. Output: every connected hui-card under the
+// root (through shadow roots) whose config type is in the set. Cards inside a matched card
+// are not visited: they leave the page with it.
+function findCardsToUnload(root, types) {
+	const found = [];
+	if (!root || !types.size) return found;
+	const visit = (node) => {
+		for (const child of node.children || []) {
+			if (child.localName === "hui-card" && types.has(String(child.config?.type || "").toLowerCase())) {
+				found.push(child);
+				continue;
+			}
+			if (child.shadowRoot) visit(child.shadowRoot);
+			visit(child);
+		}
+	};
+	visit(root.shadowRoot || root);
+	return found;
+}
+
+// Input: hui-card elements. Output: one { card, placeholder } record per card taken out
+// (cards without a parent are skipped).
+function unloadCards(cards) {
+	const unloaded = [];
+	for (const card of cards) {
+		if (!card.parentNode) continue;
+		const placeholder = document.createComment("wallpanel-unloaded-card");
+		card.replaceWith(placeholder);
+		unloaded.push({ card, placeholder });
+	}
+	return unloaded;
+}
+
+// Input: records from unloadCards(). Puts each card back where its placeholder is. A
+// placeholder that left the page (Home Assistant rebuilt the section meanwhile) is
+// dropped; the rebuilt section already has its own card. Output: the number put back.
+function reloadCards(unloaded) {
+	let restored = 0;
+	for (const { card, placeholder } of unloaded) {
+		if (placeholder.isConnected) {
+			placeholder.replaceWith(card);
+			restored++;
+		} else {
+			placeholder.remove();
+		}
+	}
+	return restored;
+}
+// card-unload:end
+
 const underlayMediaQuery = createUnderlayMediaQuery(EventTarget, Event);
 let underlaySectionHook = null;
 let underlaySwitchSequence = 0;
@@ -2555,6 +2624,7 @@ function initWallpanel() {
 				checkUnderlayHuiRoot(this.screensaverRunning());
 			}
 			if (this.screensaverRunning()) {
+				this.unloadScreensaverCards();
 				if (config.disable_screensaver_on_browser_mod_popup && getActiveBrowserModPopup()) {
 					this.stopScreensaver(config.fade_out_time_browser_mod_popup);
 				} else {
@@ -6278,6 +6348,25 @@ function initWallpanel() {
 			return Boolean(this.screensaverStartedAt) && this.screensaverStartedAt > 0;
 		}
 
+		// unload_cards_while_screensaver: called every second while the screensaver runs, so
+		// cards that appear later (navigation, a view re-render) are taken out too.
+		unloadScreensaverCards() {
+			const types = normalizeUnloadCardTypes(config.unload_cards_while_screensaver);
+			if (!types.size) return;
+			const cards = findCardsToUnload(getHuiRoot(), types);
+			if (!cards.length) return;
+			this.unloadedCards = (this.unloadedCards || []).concat(unloadCards(cards));
+			logger.debug(`Unloaded ${cards.length} card(s) while the screensaver runs`);
+		}
+
+		// Put the cards taken out by unloadScreensaverCards() back.
+		reloadScreensaverCards() {
+			if (!this.unloadedCards || !this.unloadedCards.length) return;
+			const restored = reloadCards(this.unloadedCards);
+			logger.debug(`Put back ${restored} card(s) after the screensaver`);
+			this.unloadedCards = [];
+		}
+
 		// API for use with Browser Mod.
 		stopScreensaver(fadeOutTime = 0.0) {
 			logger.debug("Stop screensaver");
@@ -6290,6 +6379,8 @@ function initWallpanel() {
 			this.mediaLoadRetryAt = 0;
 			this.screensaverStartedAt = null;
 			this.screensaverStoppedAt = Date.now();
+			// Put unloaded cards back first, so they reconnect while the dashboard fades in.
+			this.reloadScreensaverCards();
 
 			// pointer-events: none on the host can be overridden by descendants.
 			// Disable the whole subtree, including controls inside shadow roots.
