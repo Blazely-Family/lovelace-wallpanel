@@ -3,7 +3,7 @@
  * Released under the GNU General Public License v3.0
  */
 
-const version = "4.70.2-blazely.1";
+const version = "4.70.2-blazely.2";
 const mediaLoadRetryDelay = 1000;
 const mediaListRetryDelay = 3000;
 const mediaListRateLimitRetryDelay = 60000;
@@ -214,6 +214,30 @@ function findScreensaverButtonAt(buttons, x, y) {
 		}
 	}
 	return found;
+}
+
+// Blazely fork: Ken Burns "simple" zoom keyframes that the GPU can run on its own.
+// Upstream's keyframe also animated transform-origin (bottom left -> centre). Browsers can't
+// animate transform-origin on the compositor, so the whole zoom ran on the main thread:
+// style, paint and raster on every frame (60 per second), which is heavy on wall panel tablets.
+// This builds the same motion from transform alone: scaling about an origin that slides from
+// bottom left to centre equals scaling about the centre plus a translate of (1 - s) * (o - c).
+// Input: steps, the number of keyframe intervals (more = closer to the curved original path).
+// Output: CSS text for "@keyframes kenBurnsEffect-simple", using the --ken-burns-zoom variable.
+function kenBurnsSimpleKeyframes(steps = 10) {
+	let frames = "";
+	for (let i = 0; i <= steps; i++) {
+		const t = i / steps;
+		// Offset of the moving origin from the centre, as a share of the element size, times t.
+		// (s - 1) = (zoom - 1) * t and (o - c) = 50% * (1 - t) on each axis.
+		const share = Math.round(t * (1 - t) * 50 * 10000) / 10000;
+		frames += `
+					${Math.round(t * 1000) / 10}% {
+						transform: translate(calc((var(--ken-burns-zoom) - 1) * ${share}%), calc((var(--ken-burns-zoom) - 1) * -${share}%)) scale(calc(1 + (var(--ken-burns-zoom) - 1) * ${t}));
+					}`;
+	}
+	return `@keyframes kenBurnsEffect-simple {${frames}
+				}`;
 }
 
 let dashboardConfig = {};
@@ -2865,15 +2889,7 @@ function initWallpanel() {
 						transform: scale(1.0);
 					}
 				}
-				@keyframes kenBurnsEffect-simple {
-					0% {
-						transform-origin: bottom left;
-						transform: scale(1.0);
-					}
-					100% {
-						transform: scale(var(--ken-burns-zoom));
-					}
-				}
+				${kenBurnsSimpleKeyframes()}
 				${screensaverButtonStyles}
 				${classCss}
 				${config.custom_css}
